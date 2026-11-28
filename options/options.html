@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <title>Gyazo Extension Tycoon - 設定</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <h1>Gyazo Extension Tycoon - 設定</h1>
+
+    <section>
+      <h2>imgur アップロード</h2>
+      <p class="hint">
+        保存完了トーストの「imgur にアップ」で使う imgur API の Client ID。
+        <a href="https://api.imgur.com/oauth2/addclient" target="_blank" rel="noopener">imgur のアプリ登録ページ</a>
+        で「Anonymous usage without user authorization」を選んで登録すると発行される(Client Secret は不要)。
+      </p>
+      <label for="input-imgur-client-id">Client ID</label>
+      <div class="row">
+        <input type="text" id="input-imgur-client-id" autocomplete="off" spellcheck="false" placeholder="例: 0123456789abcde" />
+        <button id="btn-save">保存</button>
+      </div>
+      <p id="save-status" class="hint"></p>
+      <p class="hint">
+        アップロードは匿名(アカウントに紐づかない)で行われ、URL を知っている人は誰でも見られる。
+        消したいときは下の履歴の「削除」を使う(削除に必要な deletehash はこのブラウザにしか保存されない)。
+      </p>
+    </section>
+
+    <section>
+      <h2>アップロード履歴(新しい順・最大50件)</h2>
+      <p id="history-empty" class="hint">まだアップロードしていません。</p>
+      <table id="history-table" hidden>
+        <thead>
+          <tr><th>日時</th><th>URL</th><th></th></tr>
+        </thead>
+        <tbody id="history-body"></tbody>
+      </table>
+    </section>
+
+    <script src="options.js"></script>
+  </body>
+</html>

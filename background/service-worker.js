@@ -258,7 +258,7 @@ function basename(path) {
 async function saveFile(url, filename, { tabId, label, image, extra } = {}) {
   const { downloadId, finished } = await startDownload(url, filename);
   finished
-    .then((end) => {
+    .then(async (end) => {
       if (end.ok) {
         const name = basename(end.filename) || basename(filename);
         return reportToast(tabId, {
@@ -267,6 +267,10 @@ async function saveFile(url, filename, { tabId, label, image, extra } = {}) {
           detail: extra ? `${name} ${extra}` : name,
           downloadId,
           image,
+          // 「imgur にアップ」の元データ。保存したファイルそのもの(GIF も含む)。
+          // image と同じ data URL なら二重に送らない(content script 側で image を使う)。
+          upload: image?.dataUrl === url ? null : url.startsWith("data:") ? { dataUrl: url } : { blobUrl: url },
+          thumbnail: await makeThumbnailOrNull(url),
           label,
         });
       }
@@ -291,14 +295,114 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
+function isOwnBlobUrl(url) {
+  return typeof url === "string" && url.startsWith(`blob:chrome-extension://${chrome.runtime.id}/`);
+}
+
 async function fetchImageAsDataUrl(url) {
-  if (typeof url !== "string" || !url.startsWith(`blob:chrome-extension://${chrome.runtime.id}/`)) {
+  if (!isOwnBlobUrl(url)) {
     throw new Error("不正な画像URLです");
   }
   const res = await fetch(url);
   if (!res.ok) throw new Error(`画像の取得に失敗しました(${res.status})`);
   const bytes = new Uint8Array(await res.arrayBuffer());
   return `data:image/png;base64,${bytesToBase64(bytes)}`;
+}
+
+// 保存完了トーストに出すサムネイル(小さい JPEG の data URL)。Canvas が要るので offscreen に作らせる。
+// サムネイルが作れなくてもトースト自体は出したいので、失敗は null にしてログだけ残す。
+async function makeThumbnailOrNull(url) {
+  try {
+    const res = await sendToOffscreen({ type: "MAKE_THUMBNAIL", url });
+    if (res?.ok) return res.dataUrl;
+    log("thumbnail failed", res?.error);
+  } catch (err) {
+    log("thumbnail failed", err?.message || err);
+  }
+  return null;
+}
+
+// --- imgur アップロード ---
+// 保存完了トーストの「imgur にアップ」から呼ばれる。Client ID は設定画面(options/)で
+// chrome.storage.local に保存したもの。匿名アップロード(Authorization: Client-ID)なので、
+// 後から消せるよう deletehash を履歴として保存しておく(設定画面から削除できる)。
+const IMGUR_CLIENT_ID_KEY = "imgurClientId";
+const IMGUR_HISTORY_KEY = "imgurHistory";
+const IMGUR_HISTORY_MAX = 50;
+const IMGUR_API = "https://api.imgur.com/3";
+
+async function getImgurClientId() {
+  const { [IMGUR_CLIENT_ID_KEY]: id } = await chrome.storage.local.get(IMGUR_CLIENT_ID_KEY);
+  return typeof id === "string" && id.trim() ? id.trim() : null;
+}
+
+// imgur のエラーレスポンスは { data: { error: "..." | { message } }, status } の形。
+async function imgurErrorMessage(res) {
+  let msg = `HTTP ${res.status}`;
+  try {
+    const body = await res.json();
+    const e = body?.data?.error;
+    const text = typeof e === "string" ? e : e?.message;
+    if (text) msg += `: ${text}`;
+  } catch {
+    // JSON でない(レート制限時の HTML など)ときはステータスだけ
+  }
+  if (res.status === 403) msg += "(Client ID が正しいか確認してください)";
+  if (res.status === 429) msg += "(アップロード回数の上限に達しました。しばらく待ってください)";
+  return msg;
+}
+
+// source: { blobUrl } (offscreen が作ったもの) か { dataUrl } (data:image/...)
+async function uploadToImgur(source) {
+  const clientId = await getImgurClientId();
+  if (!clientId) {
+    chrome.runtime.openOptionsPage();
+    return { ok: false, needsSetup: true, error: "設定画面で imgur の Client ID を設定してください" };
+  }
+
+  const url = source?.blobUrl ?? source?.dataUrl;
+  const valid = isOwnBlobUrl(url) || (typeof url === "string" && url.startsWith("data:image/"));
+  if (!valid) throw new Error("不正な画像URLです");
+  const fileRes = await fetch(url);
+  if (!fileRes.ok) throw new Error(`画像の取得に失敗しました(${fileRes.status})。時間が経って破棄された可能性があります`);
+  const blob = await fileRes.blob();
+
+  const form = new FormData();
+  form.append("image", blob, blob.type === "image/gif" ? "capture.gif" : "capture.png");
+  form.append("type", "file");
+  log("uploading to imgur", `${blob.size} bytes`, blob.type);
+  const res = await fetch(`${IMGUR_API}/image`, {
+    method: "POST",
+    headers: { Authorization: `Client-ID ${clientId}` },
+    body: form,
+  });
+  if (!res.ok) throw new Error(`imgur へのアップロードに失敗しました(${await imgurErrorMessage(res)})`);
+  const body = await res.json();
+  const data = body?.data;
+  if (!body?.success || !data?.link) throw new Error("imgur の応答にURLがありません");
+  log("uploaded to imgur", data.link);
+
+  const { [IMGUR_HISTORY_KEY]: history = [] } = await chrome.storage.local.get(IMGUR_HISTORY_KEY);
+  history.unshift({ id: data.id, link: data.link, deletehash: data.deletehash, uploadedAt: Date.now() });
+  await chrome.storage.local.set({ [IMGUR_HISTORY_KEY]: history.slice(0, IMGUR_HISTORY_MAX) });
+  return { ok: true, link: data.link };
+}
+
+async function deleteFromImgur(deletehash) {
+  if (typeof deletehash !== "string" || !deletehash) throw new Error("deletehash がありません");
+  const clientId = await getImgurClientId();
+  if (!clientId) throw new Error("imgur の Client ID が設定されていません");
+  const res = await fetch(`${IMGUR_API}/image/${encodeURIComponent(deletehash)}`, {
+    method: "DELETE",
+    headers: { Authorization: `Client-ID ${clientId}` },
+  });
+  // すでに消えている(404)なら履歴から消すだけでよい
+  if (!res.ok && res.status !== 404) throw new Error(await imgurErrorMessage(res));
+  const { [IMGUR_HISTORY_KEY]: history = [] } = await chrome.storage.local.get(IMGUR_HISTORY_KEY);
+  await chrome.storage.local.set({
+    [IMGUR_HISTORY_KEY]: history.filter((item) => item.deletehash !== deletehash),
+  });
+  return { ok: true };
 }
 
 // 撮影のたびに残っているトーストが画像に写り込まないよう、撮影前に消してもらう。
@@ -577,6 +681,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: true, dataUrl: await fetchImageAsDataUrl(message.url) });
         } catch (err) {
           log("FETCH_IMAGE_DATA_URL failed", err?.message || err);
+          sendResponse({ ok: false, error: String(err?.message || err) });
+        }
+        break;
+      }
+
+      case "UPLOAD_IMGUR": {
+        // トーストの「imgur にアップ」
+        try {
+          sendResponse(await uploadToImgur(message.source));
+        } catch (err) {
+          console.error(LOG_PREFIX, "UPLOAD_IMGUR failed", err);
+          sendResponse({ ok: false, error: String(err?.message || err) });
+        }
+        break;
+      }
+
+      case "IMGUR_DELETE": {
+        // 設定画面の履歴の「削除」
+        try {
+          sendResponse(await deleteFromImgur(message.deletehash));
+        } catch (err) {
+          console.error(LOG_PREFIX, "IMGUR_DELETE failed", err);
           sendResponse({ ok: false, error: String(err?.message || err) });
         }
         break;

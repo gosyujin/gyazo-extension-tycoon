@@ -180,3 +180,8 @@ document.getElementById("btn-shortcuts").addEventListener("click", () => {
   selectSize.value = savedSettings.size;
   renderRecordingState(state);
 })();
+
+// 設定画面(imgur の Client ID など)。manifest の options_ui。
+document.getElementById("btn-options").addEventListener("click", () => {
+  chrome.runtime.openOptionsPage();
+});
