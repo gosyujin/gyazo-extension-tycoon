@@ -1038,8 +1038,10 @@
   //   スタイルごと自己完結させている。
   // - 既定は右上。矩形選択・要素選択の選択枠やツールバーと重なる場合は、重ならない隅へ逃げる
   //   (選択枠の外側に出して、連続撮影の邪魔にも画像への写り込みにもならないようにするため)。
-  const TOAST_AUTO_HIDE_MS = 8000;
-  const TOAST_ERROR_HIDE_MS = 10000;
+  // サムネイルを見て「imgur にアップ」するか決める時間を取れるよう、長めに出す(0.16.0 で 8秒 → 20秒)
+  const TOAST_AUTO_HIDE_MS = 20000;
+  const TOAST_ERROR_HIDE_MS = 15000;
+  const TOAST_AFTER_UPLOAD_MS = 15000; // imgur アップロード完了後、URL を確認できるまで残す時間
   const TOAST_AFTER_LEAVE_MS = 3000; // マウスが離れてから消えるまで
   const TOAST_MARGIN = 12; // 画面端との余白
   const TOAST_AVOID_PADDING = 8; // 選択枠・ツールバーとの最低限の間隔
@@ -1053,10 +1055,10 @@
       top: 0;
       box-sizing: border-box;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 10px;
       width: max-content;
-      max-width: min(460px, calc(100vw - 24px));
+      max-width: min(520px, calc(100vw - 24px));
       padding: 8px 8px 8px 12px;
       border-radius: 8px;
       border-left: 4px solid #27ae60;
@@ -1071,6 +1073,16 @@
     /* 最初の配置が済んでから有効にする(左上から滑ってくる動きを防ぐ) */
     .toast.ready { transition: left 180ms ease, top 180ms ease, opacity 150ms ease; }
     .toast.error { border-left-color: #eb5757; }
+    .thumb {
+      display: block;
+      flex-shrink: 0;
+      max-width: 120px;
+      max-height: 80px;
+      border-radius: 4px;
+      background: #fff;
+      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2);
+    }
+    .body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
     .text { min-width: 0; }
     .title { font-weight: 600; white-space: nowrap; }
     .detail {
@@ -1081,7 +1093,16 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .actions { display: flex; gap: 6px; flex-shrink: 0; }
+    .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .status {
+      color: #c4c7c5;
+      font-size: 11px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .status.error { color: #ff8a80; white-space: normal; }
+    .status a { color: #8ab4f8; }
     button {
       padding: 4px 8px;
       border: 1px solid rgba(255, 255, 255, 0.35);
@@ -1104,6 +1125,8 @@
   let toastWatchTimer = null;
   // 撮影中だけトーストを隠すための入れ子カウンター(保存ボタン → タイル撮影のように重なる)
   let toastCaptureHideDepth = 0;
+  // imgur アップロード中は自動で消さない(結果の URL を見せるため)
+  let toastBusy = false;
 
   function dismissToast() {
     clearTimeout(toastHideTimer);
@@ -1114,6 +1137,7 @@
     toastHostEl = null;
     toastEl = null;
     toastCorner = null;
+    toastBusy = false;
   }
 
   // 撮影(画面キャプチャ)の間だけトーストを非表示にする。写り込み防止用。
@@ -1124,6 +1148,7 @@
 
   function scheduleToastHide(ms) {
     clearTimeout(toastHideTimer);
+    if (toastBusy) return; // imgur アップロード中は消さない(終わったら改めて予約する)
     toastHideTimer = setTimeout(dismissToast, ms);
   }
 
@@ -1219,8 +1244,74 @@
     return dataUrlToBlob(dataUrl);
   }
 
-  // opts: { ok, title, detail?, downloadId?, image? }
-  function showToast({ ok, title, detail, downloadId, image }) {
+  // 「imgur にアップ」ボタン。押すと background にアップロードを頼み、結果(URL)をトーストに出す。
+  // source: { blobUrl } か { dataUrl }(保存したファイルそのもの)。statusEl に進捗・結果を出す。
+  function createImgurButton(source, statusEl) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "imgur にアップ";
+    btn.title = "この画像を imgur に匿名でアップロードする(URL を知っている人は誰でも見られる)";
+    btn.addEventListener("click", async () => {
+      const el = toastEl;
+      btn.disabled = true;
+      btn.textContent = "アップロード中…";
+      statusEl.hidden = true;
+      statusEl.classList.remove("error");
+      toastBusy = true;
+      clearTimeout(toastHideTimer);
+      let res;
+      try {
+        res = await chrome.runtime.sendMessage({ type: "UPLOAD_IMGUR", source });
+      } catch (err) {
+        res = { ok: false, error: String(err?.message || err) };
+      }
+      if (toastEl !== el) return; // 待っている間に別のトーストに置き換わった
+      toastBusy = false;
+      statusEl.hidden = false;
+      statusEl.replaceChildren();
+      if (res?.ok) {
+        btn.remove();
+        const link = document.createElement("a");
+        link.href = res.link;
+        link.textContent = res.link;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        statusEl.append("imgur: ", link);
+        statusEl.title = res.link;
+        const copyUrlBtn = document.createElement("button");
+        copyUrlBtn.type = "button";
+        copyUrlBtn.textContent = "URLをコピー";
+        copyUrlBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(res.link);
+            copyUrlBtn.textContent = "コピーしました ✓";
+          } catch (err) {
+            console.error(LOG_PREFIX, "copy url failed", err);
+            copyUrlBtn.textContent = "コピー失敗";
+            copyUrlBtn.title = String(err?.message || err);
+          }
+        });
+        // URL は自動ではコピーしない。アップロードを待つ間にクリックのユーザー操作が切れて
+        // 成功したりしなかったりする上、直前に「画像をコピー」した内容を勝手に上書きしてしまうため。
+        statusEl.parentElement.querySelector(".actions")?.appendChild(copyUrlBtn);
+        scheduleToastHide(TOAST_AFTER_UPLOAD_MS);
+      } else {
+        console.error(LOG_PREFIX, "imgur upload failed", res);
+        statusEl.classList.add("error");
+        statusEl.textContent = `⚠ ${res?.error ?? "imgur へのアップロードに失敗しました"}`;
+        btn.disabled = false;
+        btn.textContent = res?.needsSetup ? "設定後にもう一度" : "imgur に再アップ";
+        scheduleToastHide(TOAST_ERROR_HIDE_MS);
+      }
+      updateToastPosition();
+    });
+    return btn;
+  }
+
+  // opts: { ok, title, detail?, downloadId?, image?, upload?, thumbnail? }
+  //   image: 「画像をコピー」の元(PNG のみ)。upload: 「imgur にアップ」の元(省略時は image)。
+  //   thumbnail: 小さい JPEG の data URL(background が offscreen で作る)。
+  function showToast({ ok, title, detail, downloadId, image, upload, thumbnail }) {
     dismissToast();
 
     toastHostEl = document.createElement("div");
@@ -1240,6 +1331,19 @@
     toastEl.setAttribute("role", "status");
     const el = toastEl;
 
+    if (ok && thumbnail) {
+      const thumbEl = document.createElement("img");
+      thumbEl.className = "thumb";
+      thumbEl.src = thumbnail;
+      thumbEl.alt = "保存した画像のサムネイル";
+      // 画像の読み込みで大きさが変わるので、位置(隅からの距離)を取り直す
+      thumbEl.addEventListener("load", updateToastPosition);
+      el.appendChild(thumbEl);
+    }
+
+    const body = document.createElement("div");
+    body.className = "body";
+
     const text = document.createElement("div");
     text.className = "text";
     const titleEl = document.createElement("div");
@@ -1253,7 +1357,7 @@
       detailEl.title = detail;
       text.appendChild(detailEl);
     }
-    el.appendChild(text);
+    body.appendChild(text);
 
     const actions = document.createElement("div");
     actions.className = "actions";
@@ -1295,7 +1399,14 @@
       });
       actions.appendChild(copyBtn);
     }
-    if (actions.childElementCount > 0) el.appendChild(actions);
+    const statusEl = document.createElement("div");
+    statusEl.className = "status";
+    statusEl.hidden = true;
+    const uploadSource = upload ?? image;
+    if (ok && uploadSource) actions.appendChild(createImgurButton(uploadSource, statusEl));
+    if (actions.childElementCount > 0) body.appendChild(actions);
+    body.appendChild(statusEl);
+    el.appendChild(body);
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
@@ -1307,7 +1418,9 @@
 
     // 操作中は消えないようにする(ボタンを押す前に消えるのを防ぐ)
     el.addEventListener("mouseenter", () => clearTimeout(toastHideTimer));
-    el.addEventListener("mouseleave", () => scheduleToastHide(TOAST_AFTER_LEAVE_MS));
+    el.addEventListener("mouseleave", () => {
+      if (!toastBusy) scheduleToastHide(TOAST_AFTER_LEAVE_MS);
+    });
 
     shadow.appendChild(el);
     document.documentElement.appendChild(toastHostEl);

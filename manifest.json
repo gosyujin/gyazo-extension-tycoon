@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gyazo Extension Tycoon",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "ブラウザの画面をPNG/GIFでキャプチャするChrome拡張機能（矩形選択・要素選択・表示中ページ・ページ全体）",
   "action": {
     "default_popup": "popup/popup.html",
@@ -16,6 +16,10 @@
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
   },
   "background": {
     "service_worker": "background/service-worker.js",
@@ -53,5 +57,8 @@
     "offscreen",
     "notifications",
     "storage"
+  ],
+  "host_permissions": [
+    "https://api.imgur.com/*"
   ]
 }

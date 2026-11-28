@@ -88,13 +88,17 @@ let recording = null; // { stream, video, canvas, ctx, worker, intervalId, frame
 // であれば background からも参照できるが、この offscreen document が
 // 閉じられると無効になるため、background が chrome.downloads.download を
 // 呼び終えるまでは revoke しない(念のための保険として一定時間後に revoke する)。
+// 保存後のトーストの「画像をコピー」「imgur にアップ」も、この Blob URL を background
+// 経由で読み直す。トーストを長めに出す(マウスを乗せている間は消えない)ので、
+// それより十分長く保持する。
+const BLOB_URL_LIFETIME_MS = 10 * 60_000;
 function blobToObjectUrl(blob, label) {
   log("blobToObjectUrl", label, `${blob.size} bytes`, blob.type);
   if (blob.size === 0) {
     throw new Error(`生成されたファイルが空です(${label})`);
   }
   const url = URL.createObjectURL(blob);
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  setTimeout(() => URL.revokeObjectURL(url), BLOB_URL_LIFETIME_MS);
   return url;
 }
 
@@ -573,6 +577,32 @@ async function stopRecording({ filename }) {
   };
 }
 
+// 保存完了トーストに出すサムネイル。url は自分が作った Blob URL か data URL(PNG / GIF)。
+// GIF は先頭フレームになる。トーストでは最大 120x80 で表示するので、高DPI向けに2倍で作る。
+const THUMB_MAX_W = 240;
+const THUMB_MAX_H = 160;
+async function makeThumbnail({ url }) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`サムネイル元画像の取得に失敗しました(${res.status})`);
+  const bitmap = await createImageBitmap(await res.blob());
+  try {
+    const scale = Math.min(1, THUMB_MAX_W / bitmap.width, THUMB_MAX_H / bitmap.height);
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff"; // 透過部分が JPEG で黒くならないように
+    ctx.fillRect(0, 0, w, h);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    return { ok: true, dataUrl: canvas.toDataURL("image/jpeg", 0.85) };
+  } finally {
+    bitmap.close();
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.target !== "offscreen") return;
   log("received", message.type);
@@ -590,6 +620,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         break;
       case "STOP_RECORDING":
         sendResponse(await stopRecording(message));
+        break;
+      case "MAKE_THUMBNAIL":
+        sendResponse(await makeThumbnail(message));
         break;
       case "GET_RECORDING_STATE":
         sendResponse({

@@ -34,8 +34,13 @@ Chrome Extension (Manifest V3) として、ブラウザの画面を PNG / GIF �
 - **保存**
   - すべて `chrome.downloads.download` でダウンロードフォルダ配下 `GyazoExtensionTycoon/` に保存
   - ダウンロードが終わる(失敗する)と、操作中のページの隅に「ダウンロードしました [フォルダを表示] [画像をコピー]」というトーストを出す。「画像をコピー」は画像そのもの(PNG)をクリップボードに入れるので、Claude などにそのまま貼り付けられる(GIF は画像としてコピーできないためボタンなし)。矩形選択・要素選択の選択枠やツールバーと重なるときは、重ならない隅へ自動で逃げる。トーストを出せないページ(`chrome://` など)では従来どおり Chrome の通知にフォールバックする。
+  - トーストには保存した画像のサムネイルが出て、約20秒表示される(マウスを乗せている間は消えない)。
+- **imgur アップロード**
+  - 保存完了トーストの「imgur にアップ」で、保存したファイル(PNG / GIF)を imgur に匿名アップロードし、トーストに URL と「URLをコピー」を出す。
+  - imgur API の Client ID は設定画面(popup の「⚙ 設定」、または拡張機能の「オプション」)で設定する。未設定でボタンを押すと設定画面が開く。
+  - 設定画面にアップロード履歴(最大50件)が残り、そこから imgur 上の画像を削除できる。
 
-Gyazo / Imgur へのアップロードは未実装(将来の拡張ポイント。下記「今後の拡張」参照)。
+Gyazo へのアップロードは未実装。
 
 ## アーキテクチャ
 
@@ -46,6 +51,7 @@ Gyazo / Imgur へのアップロードは未実装(将来の拡張ポイント�
 | [offscreen/offscreen.js](offscreen/offscreen.js) | Canvas によるトリミング/タイル結合、`MediaStream` を使った GIF 用フレームサンプリング、`chrome.downloads.download` の呼び出しを担当。 |
 | [offscreen/gif-worker.js](offscreen/gif-worker.js) | GIF エンコード(パレット計算・色マッピング・LZW圧縮)専用の Web Worker。フレームサンプリングと同じスレッドで重いエンコード処理を行うとサンプリング自体が止まってカクつくため、offscreen.js から分離した(経緯は下記「実装ログ」参照)。「動画を軽量化する」オプション使用時は、保存直前にコマ数を維持したまま解像度・色数を下げて再エンコードする役割も持つ。 |
 | [popup/popup.html](popup/popup.html) / [popup.js](popup/popup.js) | ツールバーのボタン UI。 |
+| [options/options.html](options/options.html) / [options.js](options/options.js) | 設定画面(`options_ui`)。imgur の Client ID と、imgur アップロード履歴(削除ボタン付き)。 |
 | [vendor/gifenc](vendor/gifenc) | GIF エンコード用に [gifenc](https://github.com/mattdesl/gifenc)(MIT License)の配布用 ESM バンドルをそのまま同梱。ビルド不要で `import` できるため採用。 |
 
 Manifest V3 のサービスワーカーは DOM を持たないため、Canvas / `MediaStream` / `URL.createObjectURL` / GIF エンコードなど DOM 依存の処理はすべて [`chrome.offscreen`](offscreen/offscreen.js) 内に閉じ込めている。
@@ -86,7 +92,7 @@ Manifest V3 のサービスワーカーは DOM を持たないため、Canvas / 
 
 ## 今後の拡張(未実装)
 
-- 保存先を Gyazo / Imgur アップロードに切り替えられるようにする(現状は [background/service-worker.js](background/service-worker.js) の `downloadUrl()` がローカルダウンロードの唯一の保存先実装。保存先を複数用意する段階になったら、ここを差し替え可能な形に切り出す。抽象化を先取りして作り込むと使われない設計になりがちなので、今は意図的に作っていない)。
+- Gyazo へのアップロード(imgur は 0.16.0 で「保存後にトーストからアップロード」する形で実装済み。現状は [background/service-worker.js](background/service-worker.js) の `downloadUrl()` がローカルダウンロードの唯一の保存先実装。保存先を複数用意する段階になったら、ここを差し替え可能な形に切り出す。抽象化を先取りして作り込むと使われない設計になりがちなので、今は意図的に作っていない)。
 - GIF のフレームレート/最大時間/解像度を設定可能にする(popup からの設定 UI など)。現状は [offscreen/offscreen.js](offscreen/offscreen.js) 冒頭の定数で固定。
 - ツールバーアイコンの用意。
 
@@ -387,3 +393,17 @@ Manifest V3 のサービスワーカーは DOM を持たないため、Canvas / 
 - **既知の制限**: 録画中に別の画像保存が終わるとトーストが出る(選択範囲の外なので映らないが、「表示中のページを録画」だとトーストが映りうる)。巨大なフルページ画像(数十MB以上)は「画像をコピー」の受け渡し(base64)が失敗することがある。GIF の完了トーストは、録画を止めた時点のアクティブタブに出す。
 - **検証**: `chrome` API をスタブしたテストページ(ローカルHTTPサーバー)で、トースト単体の挙動(右上表示、右上の選択を避けて左上へ、上端全幅の選択を避けて右下へ、ボタン構成、フォルダ表示メッセージ、コピーが `image/png` の `ClipboardItem` を作ること、保存中の非表示、`PREPARE_CAPTURE` での消去)を確認した。**実機の Chrome での確認はできていない**。特に ①実際のダウンロード完了後にトーストが出るか(失敗時の文言も)、②「画像をコピー」で Claude などに貼り付けられるか(各保存経路: 矩形/要素/フルページ/表示中ページ/動画フレーム)、③フォルダ表示でファイラーが開くか、④連射中に選択範囲へトーストが写り込まないか、は要確認。
 - manifest を 0.15.0 に更新(機能追加のため minor バンプ)。
+
+### 2026-11-28 (保存トーストにサムネイル + 「imgur にアップ」ボタン / 設定画面)
+- 要望: 画像保存後に imgur へアップロードできるようにしたい。imgur の ID は設定画面で設定。「保存しました」トーストを長くし、保存した画像のサムネイルを出す。トーストに「この画像を imgur にアップする」ボタンを付ける。
+- **保存先を切り替えるのではなく「保存した後に追加でアップロード」にした**: 要望どおり、ローカル保存はこれまでどおり必ず行い、アップロードはトーストのボタンを押したときだけ行う。撮影画像を勝手に外部へ出さないため(imgur の匿名アップロードは URL を知っていれば誰でも見られる)。
+- **設定画面** ([options/options.html](options/options.html)): これまで設定画面は無かったので `options_ui`(`open_in_tab: true`)を新設し、popup に「⚙ 設定」ボタンを追加した。Client ID は `chrome.storage.local` の `imgurClientId` に保存する(`storage.sync` にしないのは、他の端末へ勝手に同期させないため)。imgur の「Anonymous usage」で登録した Client ID を使う(Client Secret / OAuth は不要)。
+- **アップロード処理は background** ([background/service-worker.js](background/service-worker.js) の `uploadToImgur()`): `POST https://api.imgur.com/3/image` に `Authorization: Client-ID ...` と `FormData`(`image` = Blob)で送る。元データはトーストが持つ「保存したファイルの Blob URL / data URL」を `UPLOAD_IMGUR` で送り返してもらい、background が `fetch` で読む(content script からは offscreen の Blob URL を読めないため)。`host_permissions` に `https://api.imgur.com/*` を追加した(拡張機能を更新すると権限の確認が出る場合がある)。
+  - 匿名アップロードは後から消すのに `deletehash` が要るので、`imgurHistory`(`chrome.storage.local`、最大50件)に保存し、設定画面の履歴から削除できるようにした(`IMGUR_DELETE`)。
+  - Client ID 未設定のままボタンを押した場合は、設定画面を開き、トーストに「設定画面で…」と出す。403(Client ID 誤り)/429(回数制限)はエラー文に補足を付ける。
+- **サムネイル**: Canvas が要るので offscreen に `MAKE_THUMBNAIL` を追加し、保存したファイルから最大 240x160 の JPEG data URL を作ってトーストに載せる(表示は最大 120x80)。GIF は先頭フレーム。作れなくてもトーストは出す(ログのみ)。
+- **トーストの変更** ([content/content-script.js](content/content-script.js) の `showToast()` / `createImgurButton()`): 表示時間を 8秒→20秒(失敗 10秒→15秒)。アップロード中は自動で消えない(`toastBusy`)。成功するとリンクと「URLをコピー」を出し、15秒後に消える。**URL は自動ではクリップボードに入れない**(アップロードを待つ間にクリックのユーザー操作が切れて成否が不安定になるうえ、直前の「画像をコピー」を上書きしてしまうため)。
+- **Blob URL の寿命を 60秒→10分に延長** (`BLOB_URL_LIFETIME_MS`): トーストを長く出すようにしたので、「画像をコピー」「imgur にアップ」を押す時点で元画像が revoke 済みにならないように。連射すると画像がメモリに残る時間も延びる点はトレードオフ。
+- **既知の制限**: アップロード中に別の保存が終わってトーストが置き換わると、そのアップロード結果はトーストに出ない(アップロード自体は続き、設定画面の履歴には残る)。imgur の上限(画像 20MB 程度など)を超える巨大なフルページ画像はエラーになる。imgur は新規アプリ登録を止めている時期があり、Client ID を取れない場合がある。
+- **検証**: `node --check` での構文確認と、chrome API をスタブしたテストページでのトースト表示(サムネイル・ボタン1行配置・アップロード成功時のリンク/URLコピー表示・Client ID 未設定時の案内)まで。**実機の Chrome / 実際の imgur API での確認はできていない**。特に ①各保存経路(矩形/要素/フルページ/表示中ページ/動画フレーム/GIF)でサムネイルが出るか、②実際に imgur にアップロードできるか(GIF 含む)、③設定画面からの削除、④権限追加後の拡張機能の再読み込みで問題ないか、は要確認。
+- manifest を 0.16.0 に更新(機能追加のため minor バンプ)。
