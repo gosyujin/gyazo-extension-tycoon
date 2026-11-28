@@ -1102,6 +1102,8 @@
       white-space: nowrap;
     }
     .status.error { color: #ff8a80; white-space: normal; }
+    .status .clip { margin-top: 2px; white-space: normal; }
+    .status .clip.warn { color: #ff8a80; white-space: normal; }
     .status a { color: #8ab4f8; }
     button {
       padding: 4px 8px;
@@ -1246,6 +1248,25 @@
 
   // 「imgur にアップ」ボタン。押すと background にアップロードを頼み、結果(URL)をトーストに出す。
   // source: { blobUrl } か { dataUrl }(保存したファイルそのもの)。statusEl に進捗・結果を出す。
+  // アップロード後にクリップボードがどうなったか(background の updateClipboardAfterUpload)。
+  // 成功時は URL、失敗時・URL をコピーできなかったときは空にしている(古い内容の誤爆防止)。
+  function clipboardNote(state, uploaded) {
+    const el = document.createElement("div");
+    el.className = "clip";
+    if (state === "copied") {
+      el.textContent = "📋 URL をクリップボードにコピーしました";
+    } else if (state === "cleared" && uploaded) {
+      el.classList.add("warn");
+      el.textContent = "⚠ URL をコピーできなかったため、クリップボードを空にしました(「URLをコピー」で再試行)";
+    } else if (state === "cleared") {
+      el.textContent = "📋 クリップボードを空にしました(誤って前の内容を貼らないように)";
+    } else {
+      el.classList.add("warn");
+      el.textContent = "⚠ クリップボードを書き換えられませんでした。前にコピーした内容が残っています";
+    }
+    return el;
+  }
+
   function createImgurButton(source, statusEl) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -1291,14 +1312,16 @@
             copyUrlBtn.title = String(err?.message || err);
           }
         });
-        // URL は自動ではコピーしない。アップロードを待つ間にクリックのユーザー操作が切れて
-        // 成功したりしなかったりする上、直前に「画像をコピー」した内容を勝手に上書きしてしまうため。
+        // URL のクリップボードへのコピーは background が(offscreen で)済ませている。
+        // このボタンは、その後に別のものをコピーした場合などに手動でコピーし直す用。
         statusEl.parentElement.querySelector(".actions")?.appendChild(copyUrlBtn);
+        statusEl.appendChild(clipboardNote(res.clipboard, true));
         scheduleToastHide(TOAST_AFTER_UPLOAD_MS);
       } else {
         console.error(LOG_PREFIX, "imgur upload failed", res);
         statusEl.classList.add("error");
         statusEl.textContent = `⚠ ${res?.error ?? "imgur へのアップロードに失敗しました"}`;
+        statusEl.appendChild(clipboardNote(res?.clipboard, false));
         btn.disabled = false;
         btn.textContent = res?.needsSetup ? "設定後にもう一度" : "imgur に再アップ";
         scheduleToastHide(TOAST_ERROR_HIDE_MS);

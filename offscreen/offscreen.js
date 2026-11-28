@@ -603,6 +603,35 @@ async function makeThumbnail({ url }) {
   }
 }
 
+// クリップボードに text だけを書き込む("" なら空にする)。imgur アップロード後の URL コピー用。
+// - content script(ページ側)の navigator.clipboard はページにフォーカスが無いと失敗し、アップロードを
+//   待つ間にユーザーが別のタブ/ウィンドウへ移ると書けない。offscreen document での
+//   execCommand("copy") はフォーカスに関係なく書けるので、ここで行う(manifest の clipboardWrite 権限)。
+// - copy イベントで中身を差し替えて preventDefault すると、クリップボードはこの内容だけに置き換わる
+//   (直前に「画像をコピー」した画像なども消える)。空文字なら「空」になり、誤って古い内容を貼るのを防げる。
+function writeClipboardText({ text }) {
+  const value = typeof text === "string" ? text : "";
+  const textarea = document.createElement("textarea");
+  textarea.value = value || " "; // 選択範囲が空だと copy が起きないことがあるので、ダミーを入れておく
+  document.body.appendChild(textarea);
+  let wrote = false;
+  const onCopy = (event) => {
+    event.clipboardData.setData("text/plain", value);
+    event.preventDefault();
+    wrote = true;
+  };
+  document.addEventListener("copy", onCopy);
+  try {
+    textarea.select();
+    const ok = document.execCommand("copy");
+    if (!ok || !wrote) throw new Error("クリップボードに書き込めませんでした(execCommand が失敗)");
+    return { ok: true };
+  } finally {
+    document.removeEventListener("copy", onCopy);
+    textarea.remove();
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.target !== "offscreen") return;
   log("received", message.type);
@@ -620,6 +649,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         break;
       case "STOP_RECORDING":
         sendResponse(await stopRecording(message));
+        break;
+      case "WRITE_CLIPBOARD_TEXT":
+        sendResponse(writeClipboardText(message));
         break;
       case "MAKE_THUMBNAIL":
         sendResponse(await makeThumbnail(message));
