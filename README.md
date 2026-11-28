@@ -406,7 +406,7 @@ Manifest V3 のサービスワーカーは DOM を持たないため、Canvas / 
 - **トーストの変更** ([content/content-script.js](content/content-script.js) の `showToast()` / `createImgurButton()`): 表示時間を 8秒→20秒(失敗 10秒→15秒)。アップロード中は自動で消えない(`toastBusy`)。成功するとリンクと「URLをコピー」を出し、15秒後に消える。**URL は自動ではクリップボードに入れない**(アップロードを待つ間にクリックのユーザー操作が切れて成否が不安定になるうえ、直前の「画像をコピー」を上書きしてしまうため)。
 - **Blob URL の寿命を 60秒→10分に延長** (`BLOB_URL_LIFETIME_MS`): トーストを長く出すようにしたので、「画像をコピー」「imgur にアップ」を押す時点で元画像が revoke 済みにならないように。連射すると画像がメモリに残る時間も延びる点はトレードオフ。
 - **既知の制限**: アップロード中に別の保存が終わってトーストが置き換わると、そのアップロード結果はトーストに出ない(アップロード自体は続き、設定画面の履歴には残る)。imgur の上限(画像 20MB 程度など)を超える巨大なフルページ画像はエラーになる。imgur は新規アプリ登録を止めている時期があり、Client ID を取れない場合がある。
-- **検証**: `node --check` での構文確認と、chrome API をスタブしたテストページでのトースト表示(サムネイル・ボタン1行配置・アップロード成功時のリンク/URLコピー表示・Client ID 未設定時の案内)まで。**実機の Chrome / 実際の imgur API での確認はできていない**。特に ①各保存経路(矩形/要素/フルページ/表示中ページ/動画フレーム/GIF)でサムネイルが出るか、②実際に imgur にアップロードできるか(GIF 含む)、③設定画面からの削除、④権限追加後の拡張機能の再読み込みで問題ないか、は要確認。
+- **検証**: `node --check` での構文確認と、chrome API をスタブしたテストページでのトースト表示確認に加え、**実機の Chrome と実際の imgur API でユーザーが動作確認し、問題なし(2026-11-28 確認済み)**。
 - manifest を 0.16.0 に更新(機能追加のため minor バンプ)。
 
 ### 2026-11-28 (imgur アップロード後に URL を自動コピー / 失敗時はクリップボードを空に)
@@ -414,5 +414,5 @@ Manifest V3 のサービスワーカーは DOM を持たないため、Canvas / 
 - 0.16.0 では「自動コピーしない」としていた(理由: ページの `navigator.clipboard` はアップロードを待つ間にフォーカスやクリック操作の有効期限が切れて不安定)。今回は**コピーを offscreen document で行う**ことでこの問題を避けた。offscreen での `document.execCommand("copy")` はページのフォーカスに関係なく書ける(manifest に `clipboardWrite` 権限、offscreen の reasons に `CLIPBOARD` を追加)。アップロード中にユーザーが別のタブへ移っても、トーストが別の保存で置き換わってもコピーされる。
 - **書き込み方**([offscreen/offscreen.js](offscreen/offscreen.js) の `writeClipboardText()`): `copy` イベントで `clipboardData.setData("text/plain", text)` して `preventDefault()` する。こうするとクリップボードはその内容だけに置き換わる(直前に「画像をコピー」した画像も消える)。空文字を渡すと「空」になる。
 - **判定**([background/service-worker.js](background/service-worker.js) の `updateClipboardAfterUpload()`): 成功時は URL を書く。失敗時(Client ID 未設定も含む)、または URL を書けなかったときは空にする。結果を `copied` / `cleared` / `failed`(空にすらできず前の内容が残っている)でトーストに返し、トーストに1行で表示する。「URLをコピー」ボタンは手動で再コピーする用として残した。
-- **未検証(実機のChromeで要確認)**: ①成功後に URL が貼り付けられるか(別タブに移ってから貼っても)、②失敗時(Client ID をわざと間違える等)に貼り付けると空になるか、③「画像をコピー」→ アップロード失敗 で画像も消えるか。
+- **確認済み(2026-11-28)**: 実機の Chrome でユーザーが動作確認し、問題なし(成功後の URL の貼り付け、失敗時にクリップボードが空になること)。
 - manifest を 0.16.1 に更新(patch バンプ)。`clipboardWrite` 権限の追加により、更新時に権限確認が出る場合がある。
