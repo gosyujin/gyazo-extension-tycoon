@@ -76,9 +76,9 @@ async function ensureOffscreenDocument() {
   log("creating offscreen document");
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_URL,
-    reasons: ["USER_MEDIA", "BLOBS"],
+    reasons: ["USER_MEDIA", "BLOBS", "CLIPBOARD"],
     justification:
-      "タブ録画(MediaStream)、キャプチャ画像のトリミング/結合、GIFエンコード、ファイルダウンロードのため",
+      "タブ録画(MediaStream)、キャプチャ画像のトリミング/結合、GIFエンコード、ファイルダウンロード、imgur の URL のクリップボードへのコピーのため",
   });
 }
 
@@ -388,6 +388,26 @@ async function uploadToImgur(source) {
   return { ok: true, link: data.link };
 }
 
+// アップロード結果に合わせてクリップボードを書き換える。成功なら URL、失敗なら空にする
+// (古い URL や画像を「アップロードできた」と思って貼ってしまう誤爆を防ぐため)。
+// URL のコピーに失敗したときも空にする。結果はトーストに出す: "copied" / "cleared" / "failed"
+// (failed = 空にすることすらできず、クリップボードには前の内容が残っている)。
+async function writeClipboardText(text) {
+  try {
+    const res = await sendToOffscreen({ type: "WRITE_CLIPBOARD_TEXT", text });
+    if (res?.ok) return true;
+    console.error(LOG_PREFIX, "clipboard write failed", res?.error);
+  } catch (err) {
+    console.error(LOG_PREFIX, "clipboard write failed", err);
+  }
+  return false;
+}
+
+async function updateClipboardAfterUpload(link) {
+  if (link && (await writeClipboardText(link))) return "copied";
+  return (await writeClipboardText("")) ? "cleared" : "failed";
+}
+
 async function deleteFromImgur(deletehash) {
   if (typeof deletehash !== "string" || !deletehash) throw new Error("deletehash がありません");
   const clientId = await getImgurClientId();
@@ -687,13 +707,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case "UPLOAD_IMGUR": {
-        // トーストの「imgur にアップ」
+        // トーストの「imgur にアップ」。成功したら URL をクリップボードへ、失敗したら空にする。
+        let result;
         try {
-          sendResponse(await uploadToImgur(message.source));
+          result = await uploadToImgur(message.source);
         } catch (err) {
           console.error(LOG_PREFIX, "UPLOAD_IMGUR failed", err);
-          sendResponse({ ok: false, error: String(err?.message || err) });
+          result = { ok: false, error: String(err?.message || err) };
         }
+        result.clipboard = await updateClipboardAfterUpload(result.ok ? result.link : null);
+        log("clipboard after upload:", result.clipboard);
+        sendResponse(result);
         break;
       }
 
