@@ -13,7 +13,7 @@
 
 `background/` / `offscreen/` / `content/` の MV3 の罠は `.claude/rules/` にあり、Read / Edit ツールで該当ファイルを開くと自動で読み込まれる。Bash(`cat` / `sed` / `grep` など)で読み書きするときは自動では読み込まれないので、先に該当する `.claude/rules/*.md` を読む。
 
-中身の見出し: サービスワーカーの状態は信用しない / offscreen に `chrome.downloads` は無い / `sendMessage` で Blob を送らない / `captureVisibleTab` のレート制限 / content script の再注入は選択を壊す / 拡張機能の UI は撮影に写り込む / 他コンテキストの Blob URL は content script から fetch できない。
+中身の見出し: サービスワーカーの状態は信用しない / offscreen に `chrome.downloads` は無い / `sendMessage` で Blob を送らない / `captureVisibleTab` のレート制限 / content script の再注入は選択を壊す / 拡張機能の UI は撮影に写り込む / 撮影のスクロールは `scrollToInstant()` / 他コンテキストの Blob URL は content script から fetch できない。
 
 ## いつも効かせる注意
 
