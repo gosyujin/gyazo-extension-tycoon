@@ -67,7 +67,7 @@ Manifest V3 のサービスワーカーは DOM を持たないため、Canvas / 
 
 - GIFフレームサンプリングの目標fpsは popup / 矩形・要素選択ツールバーの入力欄(1〜60、デフォルト30)でユーザーが録画開始時に指定できる([offscreen/offscreen.js](offscreen/offscreen.js) の `resolveFps()`)。`chrome.commands` のキーボードショートカット(`record-visible`)経由のみ入力UIが無くデフォルト30fps固定。GIFのエンコード解像度(長辺上限px)も、fps・差分しきい値と同様 popup / ツールバーの「サイズ」ドロップダウン(大=960px/中=640px/小=400px、デフォルト大)でユーザーが選べる([offscreen/offscreen.js](offscreen/offscreen.js) の `GIF_SIZE_PRESETS`/`resolveMaxDimension()`)。`GIF_PALETTE_REFRESH_INTERVAL`(パレット再計算間隔、現在 10フレームに1回)、`GIF_MAX_DURATION_MS`(暴走防止用の最大録画時間、現在 90秒。fpsに関わらず一定)、`MAX_PENDING_FRAMES`(エンコードWorkerへの未処理フレームのバックログ上限、現在 120)は容量よりなめらかさを優先する方針の暫定値。画質・ファイルサイズ・CPU負荷を見ながら今後調整する([offscreen/offscreen.js](offscreen/offscreen.js) 冒頭の定数)。GIFエンコード自体(quantize/applyPalette/writeFrame)は [offscreen/gif-worker.js](offscreen/gif-worker.js) という専用Workerに分離されており、メインスレッド側はフレーム取り込み(drawImage/getImageData)のみを担当する(経緯は下記「実装ログ」参照)。フレーム差分エンコード(最後に実際に描画したピクセルと比べて変化の小さいピクセルを透過にしてファイルサイズを削減する仕組み)の差分しきい値も、fpsと同様 popup / ツールバーの入力欄(0〜255、デフォルト24)でユーザーが調整できる([offscreen/gif-worker.js](offscreen/gif-worker.js) の `diffThreshold`。大きいほどファイルサイズは下がるが残像のリスクが増える。詳細は下記「実装ログ」2026-09-28参照)。
 - GIF録画の矩形選択・要素選択は、選択した範囲を毎フレーム切り出す都合上、ビューポートに収まる範囲のみ対応。ビューポートより大きい/画面外にはみ出す要素は録画できない(PNGのフルページ撮影のようなスクロールしながらのタイル結合は、録画中にスクロール位置を動かすと録画内容自体が乱れるため未対応)。
-- フルページ/大きい要素のタイル撮影は、スクロール後に固定ディレイ(`SCROLL_SETTLE_MS` = 300ms)を待つだけの素朴な実装。遅延読み込み画像に対応できない、といった既知の制限がある(`position: fixed/sticky` 要素の重複写り込みは 2026-10-23 に対処済み。下記「実装ログ」参照)。
+- フルページ/大きい要素のタイル撮影は、スクロール後に固定ディレイ(`SCROLL_SETTLE_MS` = 300ms)と、スクロール位置が止まるのを待つだけの素朴な実装。遅延読み込み画像に対応できない、といった既知の制限がある(`position: fixed/sticky` 要素の重複写り込みは 2026-10-23 に対処済み。下記「実装ログ」参照)。
 - アイコンは仮の単色プレースホルダー(`icons/`、`vendor` 同様に本物のデザインは未着手)。
 - 拡張機能のロード・実際の操作確認は、このセッションで使えるプレビューブラウザ(サンドボックス化されており `chrome://extensions` や拡張機能の読み込みに対応していない)では検証できない。**実機の Chrome で動作確認する必要がある**(下記「セットアップ」「うまく動かないとき」参照)。
 
@@ -409,3 +409,14 @@ Manifest V3 のサービスワーカーは DOM を持たないため、Canvas / 
 - **判定**([background/service-worker.js](background/service-worker.js) の `updateClipboardAfterUpload()`): 成功時は URL を書く。失敗時(Client ID 未設定も含む)、または URL を書けなかったときは空にする。結果を `copied` / `cleared` / `failed`(空にすらできず前の内容が残っている)でトーストに返し、トーストに1行で表示する。「URLをコピー」ボタンは手動で再コピーする用として残した。
 - **確認済み(2026-11-28)**: 実機の Chrome でユーザーが動作確認し、問題なし(成功後の URL の貼り付け、失敗時にクリップボードが空になること)。
 - manifest を 0.16.1 に更新(patch バンプ)。`clipboardWrite` 権限の追加により、更新時に権限確認が出る場合がある。
+
+### 2026-12-16 (フルページ撮影でグラフがつぶれる / 行が重複する問題)
+- 報告: tycoon-mill の SwitchBot ページを「ページ全体を保存」すると、絶対湿度のグラフの上側が欠けてつぶれて見える。同じ画像のメモ欄でも、行の重なりと重複が起きていた。
+- **原因**: 対象ページの CSS に `html { scroll-behavior: smooth; }` があり、`window.scrollTo(x, y)` がアニメーションになっていた。`runTileCapture()` はスクロールの 300ms 後に `scrollY` を記録するが、この時点でまだ動いている途中で、実際の撮影はさらに進んだ位置で行われる。結合(`processTiles`)は記録した位置にタイルを貼るだけなので、ずれた分だけ継ぎ目で欠け・重複が出る。グラフの描画やページ側の不具合ではない。
+- **対応**([content/content-script.js](content/content-script.js)):
+  - 撮影のスクロール(撮影後に元の位置へ戻す分も)を `scrollToInstant()`(`behavior: "instant"`)にした。`"auto"` は CSS の指定に従うので使えない。ページの style を書き換えて戻す方法より副作用が少ない。
+  - ページ側の JS が独自に慣性スクロールをしている場合は `instant` でも防げないため、スクロール位置が止まるまで待つ(`waitForScrollStable()`、上限2秒)。さらに撮影の前後で位置を比べ、動いていたらそのタイルを撮り直す(最大3回)。
+- 要素選択で画面からはみ出す要素を保存する場合も同じ `runTileCapture()` を通るので、同時に直る。
+- **既知の制限**: 撮影中にページの内容が増減してレイアウト自体が動く場合のずれは防げない。
+- **検証**: `chrome` API をスタブしたテストページ(ローカルHTTPサーバー)で、記録した位置と撮影時の実際の位置の差を新旧で比較した。`scroll-behavior: smooth` では旧版が最大 626px、JS の慣性スクロールを模した条件では旧版が最大 600px ずれ、新版はどちらも全タイル 0px。**実機の Chrome での確認はまだ**。
+- manifest を 0.16.2 に更新(バグ修正のため patch バンプ)。

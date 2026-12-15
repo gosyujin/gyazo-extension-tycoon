@@ -21,6 +21,8 @@
 
   const MAX_TILES = 80; // フルページ撮影の安全上限(暴走防止の暫定値。要調整)
   const SCROLL_SETTLE_MS = 300; // スクロール後、再描画/遅延読み込みを待つ暫定ディレイ
+  const SCROLL_STABLE_TIMEOUT_MS = 2000; // スクロール位置が止まるのを待つ上限
+  const MAX_TILE_RETAKES = 3; // 撮影中にスクロール位置が動いたタイルを撮り直す回数の上限
 
   let overlayEl = null; // 矩形ドラッグ中だけ存在する全面オーバーレイ(ドラッグ確定後は外す)
   let selectionBoxEl = null;
@@ -910,6 +912,28 @@
     return null;
   }
 
+  // アニメーションなしでスクロールする。ページ側の CSS に scroll-behavior: smooth があると
+  // scrollTo(x, y) は滑らかに動き、記録した位置と実際に写る位置がずれるため、
+  // behavior: "instant" を明示して CSS の指定を上書きする("auto" では CSS に従ってしまう)。
+  function scrollToInstant(left, top) {
+    window.scrollTo({ left, top, behavior: "instant" });
+  }
+
+  // スクロール位置が止まる(連続する描画で変わらなくなる)まで待つ。ページ側の JS が
+  // 独自に慣性スクロールをしている場合など、behavior: "instant" では防げない動きのため。
+  async function waitForScrollStable() {
+    const deadline = Date.now() + SCROLL_STABLE_TIMEOUT_MS;
+    let x = window.scrollX;
+    let y = window.scrollY;
+    while (Date.now() < deadline) {
+      await nextPaint();
+      if (window.scrollX === x && window.scrollY === y) return;
+      x = window.scrollX;
+      y = window.scrollY;
+    }
+    log("scroll position did not settle", { x, y });
+  }
+
   // sticky 要素が「今まさに貼り付いている(=スクロールしても画面上の位置が動かない)」か。
   // 貼り付いていない sticky はページの流れの中の通常位置にあるだけなので隠す必要がない。
   function isStickyStuck(cs, rect, viewportHeight) {
@@ -979,9 +1003,10 @@
     setToastCaptureHidden(true);
     try {
       for (let i = 0; i < MAX_TILES && currentY < endY; i++) {
-        window.scrollTo(pageLeft, currentY);
+        scrollToInstant(pageLeft, currentY);
         await waitFor(SCROLL_SETTLE_MS);
-        const actualScrollY = window.scrollY;
+        await waitForScrollStable();
+        let actualScrollY = window.scrollY;
 
         if (actualScrollY === lastScrollY) break; // これ以上スクロールできない(下端に到達)
         lastScrollY = actualScrollY;
@@ -994,11 +1019,27 @@
         });
         await nextPaint();
 
-        const dataUrl = await captureNowWithRetry();
+        // 結合は「記録した位置」にタイルを貼るだけなので、記録した位置と撮影された位置が
+        // ずれると継ぎ目が欠けたり重複したりする。撮影の前後で位置が変わっていたら撮り直す。
+        let dataUrl = null;
+        let pageX = window.scrollX;
+        for (let retake = 0; retake <= MAX_TILE_RETAKES; retake++) {
+          pageX = window.scrollX;
+          actualScrollY = window.scrollY;
+          dataUrl = await captureNowWithRetry();
+          if (window.scrollX === pageX && window.scrollY === actualScrollY) break;
+          log(`tile ${i + 1} moved during capture`, {
+            retake,
+            before: actualScrollY,
+            after: window.scrollY,
+          });
+          await waitForScrollStable();
+        }
+        lastScrollY = actualScrollY;
         if (!dataUrl) {
           log(`tile ${i + 1} capture failed after retries, skipping`, { actualScrollY });
         } else {
-          tiles.push({ dataUrl, pageY: actualScrollY, pageX: window.scrollX });
+          tiles.push({ dataUrl, pageY: actualScrollY, pageX });
         }
         log(`captured tile ${i + 1}`, { actualScrollY, dataUrlLength: dataUrl?.length });
 
@@ -1007,7 +1048,7 @@
       }
     } finally {
       restoreFloating?.();
-      window.scrollTo(originalScrollX, originalScrollY);
+      scrollToInstant(originalScrollX, originalScrollY);
       setToastCaptureHidden(false);
     }
 
