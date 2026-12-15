@@ -1158,6 +1158,8 @@
     }
     button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.15); }
     button:disabled { opacity: 0.6; cursor: default; }
+    /* 処理中の一時的な無効化と区別する(このページでは押せるようにならない) */
+    button.unavailable { opacity: 0.5; border-style: dashed; cursor: not-allowed; }
     .close { border: none; padding: 2px 6px; font-size: 14px; line-height: 1; }
   `;
 
@@ -1275,6 +1277,27 @@
     return new Blob([bytes], { type: "image/png" });
   }
 
+  // navigator.clipboard / ClipboardItem は安全な接続(https:// と http://localhost など)の
+  // ページでしか提供されない。content script もページと同じ制限を受けるため、
+  // http:// のページではコピーボタンを押しても必ず失敗する。
+  function canUsePageClipboard() {
+    return (
+      window.isSecureContext &&
+      typeof navigator.clipboard?.write === "function" &&
+      typeof ClipboardItem === "function"
+    );
+  }
+
+  // 押して失敗させるのではなく、最初から押せない見た目にして理由を出す。
+  // title はマウスを乗せないと見えないので、短い理由はラベルにも書く。
+  function markCopyUnavailable(btn, label) {
+    btn.disabled = true;
+    btn.classList.add("unavailable");
+    btn.textContent = `${label}(http:// では不可)`;
+    btn.title =
+      "Chrome の制約のため、http:// のページではコピーできません(https:// か http://localhost のページなら使えます)";
+  }
+
   // image: { dataUrl } ならそのまま、{ blobUrl } なら background に取りに行ってもらう
   // (offscreen document が作った Blob URL は、ページ側からは直接読めないため)。
   async function loadImageBlob(image) {
@@ -1298,7 +1321,8 @@
       el.textContent = "📋 URL をクリップボードにコピーしました";
     } else if (state === "cleared" && uploaded) {
       el.classList.add("warn");
-      el.textContent = "⚠ URL をコピーできなかったため、クリップボードを空にしました(「URLをコピー」で再試行)";
+      el.textContent = "⚠ URL をコピーできなかったため、クリップボードを空にしました";
+      if (canUsePageClipboard()) el.textContent += "(「URLをコピー」で再試行)";
     } else if (state === "cleared") {
       el.textContent = "📋 クリップボードを空にしました(誤って前の内容を貼らないように)";
     } else {
@@ -1353,6 +1377,7 @@
             copyUrlBtn.title = String(err?.message || err);
           }
         });
+        if (!canUsePageClipboard()) markCopyUnavailable(copyUrlBtn, "URLをコピー");
         // URL のクリップボードへのコピーは background が(offscreen で)済ませている。
         // このボタンは、その後に別のものをコピーした場合などに手動でコピーし直す用。
         statusEl.parentElement.querySelector(".actions")?.appendChild(copyUrlBtn);
@@ -1461,6 +1486,7 @@
           scheduleToastHide(TOAST_AFTER_LEAVE_MS + 2000);
         }
       });
+      if (!canUsePageClipboard()) markCopyUnavailable(copyBtn, "画像をコピー");
       actions.appendChild(copyBtn);
     }
     const statusEl = document.createElement("div");
