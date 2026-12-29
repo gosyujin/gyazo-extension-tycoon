@@ -7,6 +7,7 @@ const chkLightweight = document.getElementById("chk-lightweight");
 const inputFps = document.getElementById("input-fps");
 const inputDiffThreshold = document.getElementById("input-diff-threshold");
 const selectSize = document.getElementById("select-size");
+const selectFormat = document.getElementById("select-format");
 
 // fps入力欄は数値のみ・1〜60に丸める(録画開始時にも念のため同じ丸めをかける)。
 function clampFps(value) {
@@ -34,7 +35,7 @@ inputDiffThreshold.addEventListener("change", () => {
   inputDiffThreshold.value = String(clampDiffThreshold(inputDiffThreshold.value));
 });
 
-// fps・差分しきい値・サイズは「最後に録画開始した時の値」を chrome.storage.local に
+// fps・差分しきい値・サイズ・形式は「最後に録画開始した時の値」を chrome.storage.local に
 // 保存し、次回 popup を開いたときのデフォルト値として復元する(content-script.js と
 // 同じロジック。共有モジュール化はせずそれぞれのファイルに持たせている)。
 const GIF_SETTINGS_STORAGE_KEY = "gifSettings";
@@ -47,10 +48,11 @@ async function loadSavedGifSettings() {
       fps: clampFps(saved.fps),
       diffThreshold: clampDiffThreshold(saved.diffThreshold),
       size: ["large", "medium", "small"].includes(saved.size) ? saved.size : "large",
+      format: saved.format === "mp4" ? "mp4" : "gif",
     };
   } catch (err) {
     console.error("failed to load saved GIF settings", err);
-    return { fps: 30, diffThreshold: 24, size: "large" };
+    return { fps: 30, diffThreshold: 24, size: "large", format: "gif" };
   }
 }
 
@@ -115,18 +117,27 @@ function formatCounter(state) {
 }
 
 let pollTimer = null;
+let recordingActive = false;
+
+// 録画の設定は開始時に確定させ、録画終了までは変更させない。
+// 軽量化と差分しきい値は GIF 専用なので、mp4 のときも無効にする。
+function syncSettingControls() {
+  const isMp4 = selectFormat.value === "mp4";
+  selectFormat.disabled = recordingActive;
+  inputFps.disabled = recordingActive;
+  selectSize.disabled = recordingActive;
+  chkLightweight.disabled = recordingActive || isMp4;
+  inputDiffThreshold.disabled = recordingActive || isMp4;
+}
+selectFormat.addEventListener("change", syncSettingControls);
 
 function renderRecordingState(state) {
   const isRecording = !!state?.isRecording;
   btnRecordVisible.disabled = isRecording;
   btnRecordStop.disabled = !isRecording;
-  // 「軽量化するかどうか」「fps」「差分しきい値」「サイズ」は録画開始時に確定させ、
-  // 録画終了までは変更させない。
-  chkLightweight.disabled = isRecording;
-  inputFps.disabled = isRecording;
-  inputDiffThreshold.disabled = isRecording;
-  selectSize.disabled = isRecording;
-  recordStatusEl.textContent = isRecording ? "録画中...(停止するとGIFが保存されます)" : "";
+  recordingActive = isRecording;
+  syncSettingControls();
+  recordStatusEl.textContent = isRecording ? "録画中...(停止すると保存されます)" : "";
   recordCounterEl.textContent = formatCounter(state);
 
   if (isRecording) {
@@ -147,6 +158,7 @@ btnRecordVisible.addEventListener("click", async () => {
     fps: clampFps(inputFps.value),
     diffThreshold: clampDiffThreshold(inputDiffThreshold.value),
     size: selectSize.value,
+    format: selectFormat.value,
   };
   saveGifSettings(gifSettings);
   const response = await send("START_RECORDING_VISIBLE", {
@@ -178,6 +190,7 @@ document.getElementById("btn-shortcuts").addEventListener("click", () => {
   inputFps.value = String(savedSettings.fps);
   inputDiffThreshold.value = String(savedSettings.diffThreshold);
   selectSize.value = savedSettings.size;
+  selectFormat.value = savedSettings.format;
   renderRecordingState(state);
 })();
 

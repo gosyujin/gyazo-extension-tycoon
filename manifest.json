@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Gyazo Extension Tycoon",
-  "version": "0.16.3",
-  "description": "ブラウザの画面をPNG/GIFでキャプチャするChrome拡張機能（矩形選択・要素選択・表示中ページ・ページ全体）",
+  "version": "0.17.0",
+  "description": "ブラウザの画面をPNG/GIF/mp4でキャプチャするChrome拡張機能（矩形選択・要素選択・表示中ページ・ページ全体）",
   "action": {
     "default_popup": "popup/popup.html",
     "default_title": "Gyazo Extension Tycoon",
@@ -42,10 +42,10 @@
       "description": "動画フレームを保存する"
     },
     "record-visible": {
-      "description": "表示中のページのGIF録画を開始する"
+      "description": "表示中のページの録画を開始する"
     },
     "record-stop": {
-      "description": "GIF録画を停止して保存する"
+      "description": "録画を停止して保存する"
     }
   },
   "permissions": [

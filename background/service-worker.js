@@ -78,7 +78,7 @@ async function ensureOffscreenDocument() {
     url: OFFSCREEN_URL,
     reasons: ["USER_MEDIA", "BLOBS", "CLIPBOARD"],
     justification:
-      "タブ録画(MediaStream)、キャプチャ画像のトリミング/結合、GIFエンコード、ファイルダウンロード、imgur の URL のクリップボードへのコピーのため",
+      "タブ録画(MediaStream)、キャプチャ画像のトリミング/結合、GIF/mp4エンコード、ファイルダウンロード、imgur の URL のクリップボードへのコピーのため",
   });
 }
 
@@ -254,8 +254,9 @@ function basename(path) {
 // ダウンロードを開始し、終了したらトーストで成功/失敗を知らせる。
 // label: 保存したものの名前(フォールバック通知の文言用)。
 // image: 「画像をコピー」の元画像({ dataUrl } か { blobUrl })。GIF など非対応のときは省略。
+// uploadable: false にすると「imgur にアップ」を出さない(mp4)。
 // extra: トーストの補足(フレーム数など)。
-async function saveFile(url, filename, { tabId, label, image, extra } = {}) {
+async function saveFile(url, filename, { tabId, label, image, extra, uploadable = true } = {}) {
   const { downloadId, finished } = await startDownload(url, filename);
   finished
     .then(async (end) => {
@@ -269,7 +270,7 @@ async function saveFile(url, filename, { tabId, label, image, extra } = {}) {
           image,
           // 「imgur にアップ」の元データ。保存したファイルそのもの(GIF も含む)。
           // image と同じ data URL なら二重に送らない(content script 側で image を使う)。
-          upload: image?.dataUrl === url ? null : url.startsWith("data:") ? { dataUrl: url } : { blobUrl: url },
+          upload: !uploadable || image?.dataUrl === url ? null : url.startsWith("data:") ? { dataUrl: url } : { blobUrl: url },
           thumbnail: await makeThumbnailOrNull(url),
           label,
         });
@@ -501,11 +502,11 @@ async function captureVideoFrameOnActiveTab() {
   return result;
 }
 
-async function startRecordingVisiblePage({ lightweight, fps, diffThreshold, size } = {}) {
+async function startRecordingVisiblePage({ lightweight, fps, diffThreshold, size, format } = {}) {
   const tab = await getActiveTab();
   const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
   log("got tabCapture streamId, starting offscreen recording (visible page)");
-  const result = await sendToOffscreen({ type: "START_RECORDING", streamId, lightweight, fps, diffThreshold, size });
+  const result = await sendToOffscreen({ type: "START_RECORDING", streamId, lightweight, fps, diffThreshold, size, format });
   if (result?.ok) {
     await rememberRecordingUrl(tab.url);
     setRecordingBadge(true);
@@ -540,23 +541,44 @@ async function recordedUrl() {
   return recordingUrl;
 }
 
+// 録画を保存する。保存形式(result.format)は offscreen が開始時の指定を覚えていて返してくる。
+// filenames は停止した時刻で作っておいた形式ごとのファイル名。
+async function saveRecording(result, filenames, { tabId, label, extra }) {
+  const isMp4 = result.format === "mp4";
+  const name = isMp4 ? "mp4" : "GIF";
+  const lightenedNote = result.lightened ? " ※軽量化" : "";
+  await saveFile(result.url, isMp4 ? filenames.mp4 : filenames.gif, {
+    tabId,
+    label: `${name}${label}`,
+    // GIF(アニメーション)と mp4 はクリップボードに画像としてコピーできないので image は渡さない
+    extra: `(${extra}${formatSizeMb(result.size)})${lightenedNote}`,
+    // imgur へのアップロードは画像用の処理なので、mp4 では出さない
+    uploadable: !isMp4,
+  });
+}
+
+async function recordingFilenames() {
+  const url = await recordedUrl();
+  return { gif: timestampedFilename("gif", url), mp4: timestampedFilename("mp4", url) };
+}
+
 async function stopRecordingAndSave() {
-  const filename = timestampedFilename("gif", await recordedUrl());
-  const result = await sendToOffscreen({ type: "STOP_RECORDING", filename });
+  const filenames = await recordingFilenames();
+  const result = await sendToOffscreen({ type: "STOP_RECORDING" });
   setRecordingBadge(false);
   const tabId = await activeTabIdOrNull();
   if (result?.ok && result.url) {
-    const lightenedNote = result.lightened ? " ※軽量化" : "";
-    await saveFile(result.url, filename, {
-      tabId,
-      label: "GIF",
-      // GIF(アニメーション)はクリップボードに画像としてコピーできないので image は渡さない
-      extra: `(${result.frameCount}フレーム${formatSizeMb(result.size)})${lightenedNote}`,
-    });
+    await saveRecording(result, filenames, { tabId, label: "", extra: `${result.frameCount}フレーム` });
   } else {
-    await reportFailure(tabId, `GIF: ${result?.error ?? "不明なエラー"}`);
+    await reportFailure(tabId, `録画: ${result?.error ?? "不明なエラー"}`);
   }
   return { recordingState: { isRecording: false }, result };
+}
+
+// ショートカットには形式を選ぶ UI が無いので、popup / ツールバーで最後に使った形式に合わせる。
+async function savedRecordingFormat() {
+  const { gifSettings } = await chrome.storage.local.get("gifSettings");
+  return gifSettings?.format === "mp4" ? "mp4" : "gif";
 }
 
 async function sendToOffscreen(message) {
@@ -741,21 +763,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         break;
       }
 
-      // --- 録画(GIF)関連 ---
+      // --- 録画(GIF / mp4)関連 ---
       case "RECORDING_AUTO_STOPPED": {
-        // offscreen 側の安全上限(GIF_MAX_FRAMES)到達による自動停止の通知
-        log("recording auto-stopped (max frames reached)", message.result);
+        // offscreen 側の自動停止の通知(録画時間の上限 GIF_MAX_DURATION_MS、または mp4 のエンコード失敗)
+        log("recording auto-stopped", message.result);
         setRecordingBadge(false);
         const tabId = await activeTabIdOrNull();
         if (message.result?.ok && message.result.url) {
-          const lightenedNote = message.result.lightened ? " ※軽量化" : "";
-          await saveFile(message.result.url, timestampedFilename("gif", await recordedUrl()), {
+          await saveRecording(message.result, await recordingFilenames(), {
             tabId,
-            label: "GIF(上限に達したため自動停止)",
-            extra: `(上限到達で自動停止${formatSizeMb(message.result.size)})${lightenedNote}`,
+            label: "(上限に達したため自動停止)",
+            extra: "上限到達で自動停止",
           });
         } else {
-          await reportFailure(tabId, `自動停止時のGIF保存: ${message.result?.error ?? "不明なエラー"}`);
+          await reportFailure(tabId, `録画を自動停止しました: ${message.result?.error ?? "不明なエラー"}`);
         }
         sendResponse({ ok: true });
         break;
@@ -776,6 +797,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             fps: message.fps,
             diffThreshold: message.diffThreshold,
             size: message.size,
+            format: message.format,
           })
         );
         break;
@@ -801,6 +823,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           diffThreshold: message.diffThreshold,
           size: message.size,
           masks: message.masks,
+          format: message.format,
         });
         if (result?.ok) {
           await rememberRecordingUrl(tab.url ?? sender.url);
@@ -857,7 +880,7 @@ chrome.commands.onCommand.addListener((command) => {
         await captureVideoFrameOnActiveTab();
         break;
       case "record-visible":
-        await startRecordingVisiblePage();
+        await startRecordingVisiblePage({ format: await savedRecordingFormat() });
         break;
       case "record-stop":
         await stopRecordingAndSave();

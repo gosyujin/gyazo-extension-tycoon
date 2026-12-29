@@ -2,6 +2,7 @@
 // - PNG: キャプチャ済み data URL のトリミング・タイル結合
 // - GIF: tabCapture の MediaStream からライブでフレームをサンプリングし、
 //   実際のエンコード(quantize/applyPalette/writeFrame)は gif-worker.js に委譲する
+// - mp4: サンプリングまでは GIF と共通。保存形式が mp4 のときは mp4-encoder.js に渡す
 // - 最終ファイルの chrome.downloads.download 呼び出し
 //
 // gifenc(GIFエンコード)は gif-worker.js 内でのみ読み込む。理由は下記
@@ -78,6 +79,8 @@ function resolveMaxDimension(size) {
 // 下がる)。スキップした分の経過時間は次に実際に送ったフレームのdelayに正しく
 // 反映されるため(lastFrameAtの更新をスキップ時は行わない)、再生速度自体はズレない。
 const MAX_PENDING_FRAMES = 120;
+// mp4 のエンコード待ち上限。待っているコマは GPU 側のメモリを使うことがあるので GIF より少なくする。
+const MP4_MAX_PENDING_FRAMES = 30;
 
 let recording = null; // { stream, video, canvas, ctx, worker, intervalId, frameCount, pendingFrames, width, height }
 
@@ -272,7 +275,9 @@ async function startRecording({
   diffThreshold,
   size,
   masks,
+  format,
 }) {
+  const isMp4 = format === "mp4";
   if (recording) {
     log("startRecording called while already recording");
     return { ok: false, error: "既に録画中です" };
@@ -294,6 +299,7 @@ async function startRecording({
     resolvedDiffThreshold,
     size,
     maxDimension,
+    format,
   });
 
   const videoConstraints = {
@@ -365,8 +371,23 @@ async function startRecording({
   // 縮めておけば、captureGifFrame() の drawImage が縮小込みで描いてくれるため
   // 以降のコードは変更不要。
   const downscale = Math.min(1, maxDimension / Math.max(sourceWidth, sourceHeight));
-  const width = Math.max(1, Math.round(sourceWidth * downscale));
-  const height = Math.max(1, Math.round(sourceHeight * downscale));
+  let width = Math.max(1, Math.round(sourceWidth * downscale));
+  let height = Math.max(1, Math.round(sourceHeight * downscale));
+  let mp4Module = null;
+  if (isMp4) {
+    try {
+      mp4Module = await import("./mp4-encoder.js");
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw err;
+    }
+    width = mp4Module.toEvenSize(width);
+    height = mp4Module.toEvenSize(height);
+  }
+  // 端数の丸め(mp4 は偶数への切り捨ても)で縦横の倍率がわずかに変わるため、
+  // マスクの座標変換には downscale ではなく実際の倍率を使う。
+  const encodeScaleX = width / sourceWidth;
+  const encodeScaleY = height / sourceHeight;
   log("recording resolution", { sourceWidth, sourceHeight, width, height, downscale });
 
   // マスク(黒塗り・モザイク)は毎フレーム、エンコード用canvas(クロップ・縮小後)に
@@ -376,17 +397,31 @@ async function startRecording({
     crop && cropScale && Array.isArray(masks) && masks.length > 0
       ? {
           masks,
-          originX: crop.sx * downscale,
-          originY: crop.sy * downscale,
-          scaleX: cropScale.scaleX * downscale,
-          scaleY: cropScale.scaleY * downscale,
+          originX: crop.sx * encodeScaleX,
+          originY: crop.sy * encodeScaleY,
+          scaleX: cropScale.scaleX * encodeScaleX,
+          scaleY: cropScale.scaleY * encodeScaleY,
         }
       : null;
 
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  // GIF は毎フレーム getImageData で読み戻すが、mp4 は canvas のまま渡すので読み戻さない。
+  const ctx = canvas.getContext("2d", { willReadFrequently: !isMp4 });
+
+  if (isMp4) {
+    let mp4;
+    try {
+      mp4 = await mp4Module.createMp4Encoder({ width, height, fps: resolvedFps });
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw err;
+    }
+    log("mp4 encoder ready", mp4.codec);
+    beginSampling({ stream, video, canvas, ctx, worker: null, mp4, crop, maskParams, width, height, frameIntervalMs });
+    return { ok: true };
+  }
 
   // GIFエンコード(quantize/applyPalette/writeFrame)は専用Workerに完全に委譲する。
   // 理由: これらはピクセル数に比例して重く、メインスレッド(フレームサンプリングと
@@ -419,17 +454,19 @@ async function startRecording({
     throw err;
   }
 
+  worker.addEventListener("message", (event) => {
+    if (event.data?.type === "frameDone" && recording) {
+      recording.pendingFrames = Math.max(0, recording.pendingFrames - 1);
+    }
+  });
+  beginSampling({ stream, video, canvas, ctx, worker, mp4: null, crop, maskParams, width, height, frameIntervalMs });
+  return { ok: true };
+}
+
+// フレームの取り込みを始める(GIF / mp4 共通)。worker は GIF、mp4 は mp4 のときだけ入る。
+function beginSampling(params) {
   recording = {
-    stream,
-    video,
-    canvas,
-    ctx,
-    worker,
-    crop,
-    maskParams,
-    width,
-    height,
-    frameIntervalMs,
+    ...params,
     frameCount: 0, // メインスレッドが取り込んでWorkerに送ったフレーム数
     pendingFrames: 0, // まだWorkerがエンコードし終えていないフレーム数(バックログ)
     // 各フレームのdelayを実測するための直前フレーム時刻(理由はcaptureGifFrame参照)。
@@ -442,39 +479,68 @@ async function startRecording({
     stoppedAt: null,
   };
 
-  worker.addEventListener("message", (event) => {
-    if (event.data?.type === "frameDone" && recording) {
-      recording.pendingFrames = Math.max(0, recording.pendingFrames - 1);
-    }
-  });
-
   recording.intervalId = setInterval(() => {
-    captureGifFrame();
-    if (recording && performance.now() - recording.startedAt >= GIF_MAX_DURATION_MS) {
-      log("max duration reached, auto-stopping");
-      finishRecording().then((result) => {
-        // Blob は chrome.runtime.sendMessage で JSON シリアライズできないため
-        // 必ず URL 文字列に変換してから送る。
-        if (result.ok) {
-          const url = blobToObjectUrl(result.blob, "auto-stopped-recording.gif");
-          chrome.runtime.sendMessage({
-            type: "RECORDING_AUTO_STOPPED",
-            result: {
-              ok: true,
-              url,
-              frameCount: result.frameCount,
-              lightened: result.lightened,
-              size: result.blob.size,
-            },
-          });
-        } else {
-          chrome.runtime.sendMessage({ type: "RECORDING_AUTO_STOPPED", result });
-        }
-      });
+    if (recording.mp4) {
+      try {
+        if (recording.mp4.error) throw recording.mp4.error;
+        captureMp4Frame();
+      } catch (err) {
+        // 放置すると「録画中」のまま何も記録されないので、録画を止めて失敗を知らせる。
+        console.error(LOG_PREFIX, "mp4 encode failed, stopping", err);
+        autoStop(err);
+        return;
+      }
+    } else {
+      captureGifFrame();
     }
-  }, frameIntervalMs);
+    if (performance.now() - recording.startedAt >= GIF_MAX_DURATION_MS) {
+      log("max duration reached, auto-stopping");
+      autoStop();
+    }
+  }, recording.frameIntervalMs);
+}
 
-  return { ok: true };
+// ユーザーの停止操作によらず録画を終え、結果を background に知らせる。
+// cause: エンコードエラーで止めるときの原因(省略時は録画時間の上限)。
+async function autoStop(cause) {
+  let result;
+  try {
+    result = await finishRecording(cause);
+    // Blob は chrome.runtime.sendMessage で JSON シリアライズできないため
+    // 必ず URL 文字列に変換してから送る。
+    if (result.ok) result = toSaveResult(result, "auto-stopped-recording");
+  } catch (err) {
+    console.error(LOG_PREFIX, "auto stop failed", err);
+    result = { ok: false, error: String(err?.message || err) };
+  }
+  chrome.runtime.sendMessage({ type: "RECORDING_AUTO_STOPPED", result }).catch((err) => {
+    console.error(LOG_PREFIX, "failed to report auto stop", err);
+  });
+}
+
+// 映像の現在のコマを、クロップ・縮小・マスク込みでエンコード用 canvas に描く(GIF / mp4 共通)。
+function drawCurrentFrame() {
+  const { ctx, video, width, height, crop, maskParams } = recording;
+  if (crop) {
+    ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, width, height);
+  } else {
+    ctx.drawImage(video, 0, 0, width, height);
+  }
+  if (maskParams) {
+    applyMasks(ctx, maskParams.masks, maskParams);
+  }
+}
+
+function captureMp4Frame() {
+  const { mp4, canvas, frameIntervalMs, startedAt } = recording;
+  // 時刻は録画開始からの実経過時間で記録するので、コマを飛ばしても再生速度はずれない。
+  if (mp4.pendingFrames >= MP4_MAX_PENDING_FRAMES) {
+    log("mp4 encode backlog too large, skipping this frame", mp4.pendingFrames);
+    return;
+  }
+  drawCurrentFrame();
+  mp4.addFrame(canvas, performance.now() - startedAt, frameIntervalMs);
+  recording.frameCount++;
 }
 
 function captureGifFrame() {
@@ -488,15 +554,8 @@ function captureGifFrame() {
     return;
   }
 
-  const { ctx, video, width, height, crop, maskParams, worker } = recording;
-  if (crop) {
-    ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, width, height);
-  } else {
-    ctx.drawImage(video, 0, 0, width, height);
-  }
-  if (maskParams) {
-    applyMasks(ctx, maskParams.masks, maskParams);
-  }
+  const { ctx, width, height, worker } = recording;
+  drawCurrentFrame();
   const imageData = ctx.getImageData(0, 0, width, height);
 
   // delay は目標間隔(frameIntervalMs)固定ではなく実測の経過時間を使う。
@@ -520,10 +579,15 @@ function captureGifFrame() {
   }
 }
 
-async function finishRecording() {
+// cause: mp4 のエンコードエラーで止めるときの原因。後片付けだけして失敗を返す。
+async function finishRecording(cause) {
   if (!recording) {
     log("finishRecording called but nothing is recording");
     return { ok: false, error: "録画されていません" };
+  }
+  if (recording.stoppedAt !== null) {
+    // 自動停止の保存処理中に停止ボタンが押された場合など。二重に終了処理をしない。
+    return { ok: false, error: "すでに録画を停止して保存処理中です" };
   }
   clearInterval(recording.intervalId);
   recording.stream.getTracks().forEach((t) => t.stop());
@@ -534,8 +598,26 @@ async function finishRecording() {
   // 経過時間の計算をそこで止める。
   recording.stoppedAt = performance.now();
 
-  const { worker, frameCount } = recording;
-  log("finishRecording, frameCount=", frameCount, "encode backlog=", recording.pendingFrames);
+  const { worker, mp4, frameCount } = recording;
+  log("finishRecording, frameCount=", frameCount, "encode backlog=", mp4?.pendingFrames ?? recording.pendingFrames);
+
+  if (mp4) {
+    const { width, height } = recording;
+    try {
+      if (cause) throw cause;
+      if (frameCount === 0) return { ok: false, format: "mp4", error: "フレームが取得できませんでした" };
+      const buffer = await mp4.finish();
+      log("mp4 encoded", buffer.byteLength, "bytes", { width, height });
+      const blob = new Blob([buffer], { type: "video/mp4" });
+      return { ok: true, format: "mp4", blob, frameCount, lightened: false, width, height };
+    } catch (err) {
+      console.error(LOG_PREFIX, "mp4 encoding failed", err);
+      return { ok: false, format: "mp4", error: `mp4 の作成に失敗しました: ${err?.message || err}` };
+    } finally {
+      mp4.close();
+      recording = null; // 失敗しても「録画中」のまま残さない
+    }
+  }
 
   // finish を送る時点までにキューイングした "frame" メッセージは、Worker内で
   // メッセージ到着順に同期処理されるため、Workerがそれらをすべて処理し終えてから
@@ -561,30 +643,57 @@ async function finishRecording() {
   }
   log("gif encoded", bytes.length, "bytes", { lightened, width, height });
   const blob = new Blob([bytes], { type: "image/gif" });
-  return { ok: true, blob, frameCount, lightened, width, height };
+  return { ok: true, format: "gif", blob, frameCount, lightened, width, height };
 }
 
-async function stopRecording({ filename }) {
+async function stopRecording() {
   const result = await finishRecording();
-  if (!result.ok) return result;
-  const url = blobToObjectUrl(result.blob, filename);
+  return result.ok ? toSaveResult(result, "recording") : result;
+}
+
+// finishRecording() の成功結果を、background に送れる形(Blob → Blob URL)にする。
+function toSaveResult(result, label) {
   return {
     ok: true,
-    url,
+    format: result.format,
+    url: blobToObjectUrl(result.blob, `${label}.${result.format}`),
     frameCount: result.frameCount,
     lightened: result.lightened,
     size: result.blob.size,
   };
 }
 
-// 保存完了トーストに出すサムネイル。url は自分が作った Blob URL か data URL(PNG / GIF)。
-// GIF は先頭フレームになる。トーストでは最大 120x80 で表示するので、高DPI向けに2倍で作る。
+// 保存完了トーストに出すサムネイル。url は自分が作った Blob URL か data URL(PNG / GIF / mp4)。
+// GIF と mp4 は先頭フレームになる。トーストでは最大 120x80 で表示するので、高DPI向けに2倍で作る。
 const THUMB_MAX_W = 240;
 const THUMB_MAX_H = 160;
+// 完了トーストはサムネイルを待ってから出るので、動画が読めないときも必ず打ち切る。
+const VIDEO_THUMB_TIMEOUT_MS = 3000;
+async function loadVideoFirstFrame(url) {
+  const video = document.createElement("video");
+  video.muted = true;
+  video.preload = "auto";
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("動画の読み込みがタイムアウトしました")), VIDEO_THUMB_TIMEOUT_MS);
+      video.addEventListener("loadeddata", resolve, { once: true });
+      video.addEventListener("error", () => reject(new Error("動画を読み込めませんでした")), { once: true });
+      video.src = url;
+    });
+    return await createImageBitmap(video);
+  } finally {
+    clearTimeout(timer);
+    video.removeAttribute("src");
+    video.load();
+  }
+}
+
 async function makeThumbnail({ url }) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`サムネイル元画像の取得に失敗しました(${res.status})`);
-  const bitmap = await createImageBitmap(await res.blob());
+  const blob = await res.blob();
+  const bitmap = blob.type.startsWith("video/") ? await loadVideoFirstFrame(url) : await createImageBitmap(blob);
   try {
     const scale = Math.min(1, THUMB_MAX_W / bitmap.width, THUMB_MAX_H / bitmap.height);
     const w = Math.max(1, Math.round(bitmap.width * scale));

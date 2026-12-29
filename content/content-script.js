@@ -165,7 +165,7 @@
     return Math.min(255, Math.max(0, n));
   }
 
-  // fps・差分しきい値・サイズは「最後に録画開始した時の値」を chrome.storage.local に
+  // fps・差分しきい値・サイズ・形式は「最後に録画開始した時の値」を chrome.storage.local に
   // 保存し、次回ツールバー表示時のデフォルト値として復元する(popup/popup.jsと同じ
   // ロジック。共有モジュール化はせずそれぞれのファイルに持たせている)。
   const GIF_SETTINGS_STORAGE_KEY = "gifSettings";
@@ -178,10 +178,11 @@
         fps: clampFps(saved.fps),
         diffThreshold: clampDiffThreshold(saved.diffThreshold),
         size: ["large", "medium", "small"].includes(saved.size) ? saved.size : "large",
+        format: saved.format === "mp4" ? "mp4" : "gif",
       };
     } catch (err) {
       console.error(LOG_PREFIX, "failed to load saved GIF settings", err);
-      return { fps: 30, diffThreshold: 24, size: "large" };
+      return { fps: 30, diffThreshold: 24, size: "large", format: "gif" };
     }
   }
 
@@ -303,7 +304,7 @@
       maskBtn.type = "button";
       maskBtn.textContent = text;
       maskBtn.dataset.maskType = type;
-      maskBtn.title = "ドラッグした範囲を隠す(保存する画像・GIFに反映)。もう一度押すかEscで終了";
+      maskBtn.title = "ドラッグした範囲を隠す(保存する画像・録画に反映)。もう一度押すかEscで終了";
       maskBtn.addEventListener("click", () => {
         if (maskDrawing?.type === type) exitMaskMode();
         else enterMaskMode(type);
@@ -323,6 +324,23 @@
     recordBtn.type = "button";
     recordBtn.textContent = "録画開始";
     toolbarEl.appendChild(recordBtn);
+
+    // 保存形式。mp4 は GIF より文字や色がきれいに残り、たいてい軽い。
+    const formatLabel = document.createElement("label");
+    formatLabel.className = "gyazo-ext-tycoon-toolbar-fps";
+    const formatSelect = document.createElement("select");
+    formatSelect.title = "録画の保存形式";
+    for (const [value, text] of [
+      ["gif", "GIF"],
+      ["mp4", "mp4"],
+    ]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = text;
+      formatSelect.appendChild(option);
+    }
+    formatLabel.appendChild(formatSelect);
+    toolbarEl.appendChild(formatLabel);
 
     // 「動画を軽量化する」: オンにすると、録画終了時にGIFが5MB程度を超えていた場合
     // フレーム数(なめらかさ)を保ったまま解像度・色数を下げて再エンコードする
@@ -403,12 +421,25 @@
     sizeLabel.appendChild(sizeSelect);
     toolbarEl.appendChild(sizeLabel);
 
+    // 録画中はすべての設定を固定する。軽量化と差分しきい値は GIF 専用なので mp4 でも無効にする。
+    function syncSettingControls() {
+      const isMp4 = formatSelect.value === "mp4";
+      formatSelect.disabled = recordingActive;
+      fpsInput.disabled = recordingActive;
+      sizeSelect.disabled = recordingActive;
+      lightweightCheckbox.disabled = recordingActive || isMp4;
+      diffThresholdInput.disabled = recordingActive || isMp4;
+    }
+    formatSelect.addEventListener("change", syncSettingControls);
+
     // 表示直後に、前回録画開始時の値を復元する(非同期のため一瞬デフォルト値が
     // 見えるが、ユーザーが操作するまでのごく短い時間なので許容する)。
     loadSavedGifSettings().then((settings) => {
       fpsInput.value = String(settings.fps);
       diffThresholdInput.value = String(settings.diffThreshold);
       sizeSelect.value = settings.size;
+      formatSelect.value = settings.format;
+      syncSettingControls();
     });
 
     // 録画開始からの「nフレーム / x秒」表示。画像保存(1回きりの単発処理)には
@@ -442,10 +473,7 @@
       recordingActive = isRecording;
       syncMaskButtons();
       recordBtn.textContent = isRecording ? "録画停止" : "録画開始";
-      lightweightCheckbox.disabled = isRecording;
-      fpsInput.disabled = isRecording;
-      diffThresholdInput.disabled = isRecording;
-      sizeSelect.disabled = isRecording;
+      syncSettingControls();
       counterEl.textContent = formatCounter(state);
       if (isRecording) {
         if (!toolbarPollTimer) {
@@ -479,6 +507,7 @@
               fps: clampFps(fpsInput.value),
               diffThreshold: clampDiffThreshold(diffThresholdInput.value),
               size: sizeSelect.value,
+              format: formatSelect.value,
             };
             saveGifSettings(gifSettings);
             const result = await onStartRecording({
@@ -598,7 +627,7 @@
         log("CROP_SELECTION_READY response", res);
       },
       canRecord: true,
-      onStartRecording: ({ lightweight, fps, diffThreshold, size } = {}) =>
+      onStartRecording: ({ lightweight, fps, diffThreshold, size, format } = {}) =>
         chrome.runtime.sendMessage({
           type: "RECT_READY_FOR_RECORDING",
           rect,
@@ -610,6 +639,7 @@
           fps,
           diffThreshold,
           size,
+          format,
         }),
       outlineEl: selectionBoxEl,
     });
@@ -818,11 +848,11 @@
         });
       },
       canRecord: fitsInViewport,
-      // GIF録画はライブ映像を毎フレーム切り出す都合上、フルページ撮影のような
+      // 録画はライブ映像を毎フレーム切り出す都合上、フルページ撮影のような
       // スクロールしながらのタイル分割には対応できない(録画中にスクロール位置を
       // 動かすと録画内容自体が乱れる)。ビューポートに収まる要素のみ録画可能にする。
       recordDisabledReason: "選択した要素は画面からはみ出しているため録画できません(画像保存は可能です)",
-      onStartRecording: ({ lightweight, fps, diffThreshold, size } = {}) =>
+      onStartRecording: ({ lightweight, fps, diffThreshold, size, format } = {}) =>
         chrome.runtime.sendMessage({
           type: "RECT_READY_FOR_RECORDING",
           rect: rectPayload,
@@ -834,6 +864,7 @@
           fps,
           diffThreshold,
           size,
+          format,
         }),
       outlineEl: highlightEl,
     });
