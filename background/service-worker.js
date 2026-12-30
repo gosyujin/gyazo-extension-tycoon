@@ -17,12 +17,15 @@ function log(...args) {
 }
 
 function notify(message, { isError = false } = {}) {
-  chrome.notifications.create({
-    type: "basic",
-    iconUrl: "icons/icon128.png",
-    title: isError ? "Gyazo Extension Tycoon - エラー" : "Gyazo Extension Tycoon",
-    message,
-  });
+  chrome.notifications
+    .create({
+      type: "basic",
+      // 相対パスはこのファイルのある background/ を基準に解決されて見つからず、通知自体が出なくなる。
+      iconUrl: chrome.runtime.getURL("icons/icon128.png"),
+      title: isError ? "Gyazo Extension Tycoon - エラー" : "Gyazo Extension Tycoon",
+      message,
+    })
+    .catch((err) => console.error(LOG_PREFIX, "notification failed", message, err));
 }
 
 // popup を閉じている間(矩形/要素選択からの録画開始など)も録画中であることが
@@ -502,11 +505,95 @@ async function captureVideoFrameOnActiveTab() {
   return result;
 }
 
-async function startRecordingVisiblePage({ lightweight, fps, diffThreshold, size, format } = {}) {
+// --- 録画中だけマウスカーソルを隠す ---
+// tabCapture の映像には Chrome がカーソルを合成し、これを切る API は無い(getDisplayMedia の
+// cursor 制約も Chrome は未対応)。合成されるのは「その時点のカーソル画像」なので、ページ側で
+// cursor: none にしておけば映像にも入らない。
+// - origin: "USER" の !important は、ページ側の !important より優先される。
+// - html の属性をスイッチにしているのは、ページを離れるときにページ側だけで解除できるように
+//   するため。CSS を差し込んだだけだと、録画中に別のページへ移って停止した後「戻る」で
+//   復元された(bfcache)ページに、カーソルが消えた状態が残る。
+// - 対象の絞り込みは子孫セレクタではなくスタイルクエリで行う(ページの Shadow DOM の中にも
+//   効かせるため)。拡張機能自身の UI(ツールバー等)は 0 に戻し、停止ボタンを押せるようにする。
+const HIDE_CURSOR_ATTR = "data-gyazo-ext-tycoon-hide-cursor";
+const EXT_UI = '[class*="gyazo-ext-tycoon"]';
+const HIDE_CURSOR_CSS = `
+  :root[${HIDE_CURSOR_ATTR}] { --gyazo-ext-tycoon-hide-cursor: 1; cursor: none !important; }
+  :root[${HIDE_CURSOR_ATTR}] ${EXT_UI} { --gyazo-ext-tycoon-hide-cursor: 0; cursor: default; }
+  @container style(--gyazo-ext-tycoon-hide-cursor: 1) {
+    :not(${EXT_UI}), :not(${EXT_UI})::before, :not(${EXT_UI})::after { cursor: none !important; }
+  }
+`;
+
+// 別サイトの iframe には差し込めない(権限が無いフレームは無視される)ため、その上では隠れない。
+function hideCursorCssInjection(tabId) {
+  return { target: { tabId, allFrames: true }, css: HIDE_CURSOR_CSS, origin: "USER" };
+}
+
+async function hideCursor(tabId) {
+  // 途中で失敗しても restoreCursor() で戻せるよう、先に対象のタブを覚えておく
+  // (停止までにサービスワーカーが再起動されうるので chrome.storage.session に持つ)。
+  await chrome.storage.session.set({ cursorHiddenTabId: tabId });
+  await chrome.scripting.insertCSS(hideCursorCssInjection(tabId));
+  await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    args: [HIDE_CURSOR_ATTR],
+    func: (attr) => {
+      const root = document.documentElement;
+      root.setAttribute(attr, "");
+      window.addEventListener("pagehide", () => root.removeAttribute(attr), { once: true });
+    },
+  });
+}
+
+// 隠していなければ何もしない。録画が終わるすべての経路(停止・自動停止・開始失敗)で呼ぶ。
+async function restoreCursor() {
+  const { cursorHiddenTabId: tabId } = await chrome.storage.session.get("cursorHiddenTabId");
+  if (typeof tabId !== "number") return;
+  await chrome.storage.session.remove("cursorHiddenTabId");
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      args: [HIDE_CURSOR_ATTR],
+      func: (attr) => document.documentElement.removeAttribute(attr),
+    });
+    await chrome.scripting.removeCSS(hideCursorCssInjection(tabId));
+  } catch (err) {
+    // タブが閉じられた / 別サイトへ移動した場合。元のページは pagehide で解除済みなので問題ない。
+    log("restoreCursor skipped", err?.message || err);
+  }
+}
+
+// start(録画開始処理。{ ok } を返す)の前にカーソルを隠し、開始できなければ元に戻す。
+async function startWithCursorOption(tabId, hide, start) {
+  // 録画中にもう一度開始しようとした場合(開始は失敗する)に、進行中の録画の状態を変えない。
+  if (!hide || (await queryRecordingState()).isRecording) return start();
+  try {
+    await hideCursor(tabId);
+  } catch (err) {
+    // 録画自体はできるので続けるが、カーソルが写ることは知らせる。
+    console.error(LOG_PREFIX, "hideCursor failed", err);
+    await restoreCursor();
+    notify(`このページではカーソルを隠せないため、録画にカーソルが写ります: ${err?.message || err}`, {
+      isError: true,
+    });
+  }
+  let result;
+  try {
+    result = await start();
+    return result;
+  } finally {
+    if (!result?.ok) await restoreCursor();
+  }
+}
+
+async function startRecordingVisiblePage({ lightweight, fps, diffThreshold, size, format, hideCursor } = {}) {
   const tab = await getActiveTab();
-  const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
-  log("got tabCapture streamId, starting offscreen recording (visible page)");
-  const result = await sendToOffscreen({ type: "START_RECORDING", streamId, lightweight, fps, diffThreshold, size, format });
+  const result = await startWithCursorOption(tab.id, hideCursor, async () => {
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
+    log("got tabCapture streamId, starting offscreen recording (visible page)");
+    return sendToOffscreen({ type: "START_RECORDING", streamId, lightweight, fps, diffThreshold, size, format });
+  });
   if (result?.ok) {
     await rememberRecordingUrl(tab.url);
     setRecordingBadge(true);
@@ -564,7 +651,8 @@ async function recordingFilenames() {
 
 async function stopRecordingAndSave() {
   const filenames = await recordingFilenames();
-  const result = await sendToOffscreen({ type: "STOP_RECORDING" });
+  // GIF の保存処理は数秒かかることがあるので、カーソルはその完了を待たずに戻す。
+  const [result] = await Promise.all([sendToOffscreen({ type: "STOP_RECORDING" }), restoreCursor()]);
   setRecordingBadge(false);
   const tabId = await activeTabIdOrNull();
   if (result?.ok && result.url) {
@@ -575,10 +663,14 @@ async function stopRecordingAndSave() {
   return { recordingState: { isRecording: false }, result };
 }
 
-// ショートカットには形式を選ぶ UI が無いので、popup / ツールバーで最後に使った形式に合わせる。
-async function savedRecordingFormat() {
+// ショートカットには設定を選ぶ UI が無いので、形式とカーソルの扱いは popup / ツールバーで
+// 最後に使った設定に合わせる。
+async function savedRecordingOptions() {
   const { gifSettings } = await chrome.storage.local.get("gifSettings");
-  return gifSettings?.format === "mp4" ? "mp4" : "gif";
+  return {
+    format: gifSettings?.format === "mp4" ? "mp4" : "gif",
+    hideCursor: gifSettings?.hideCursor === true,
+  };
 }
 
 async function sendToOffscreen(message) {
@@ -768,6 +860,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // offscreen 側の自動停止の通知(録画時間の上限 GIF_MAX_DURATION_MS、または mp4 のエンコード失敗)
         log("recording auto-stopped", message.result);
         setRecordingBadge(false);
+        await restoreCursor();
         const tabId = await activeTabIdOrNull();
         if (message.result?.ok && message.result.url) {
           await saveRecording(message.result, await recordingFilenames(), {
@@ -798,6 +891,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             diffThreshold: message.diffThreshold,
             size: message.size,
             format: message.format,
+            hideCursor: message.hideCursor,
           })
         );
         break;
@@ -807,23 +901,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // content script 側で選択が完了すると送られてくる。
       case "RECT_READY_FOR_RECORDING": {
         const tab = sender.tab;
-        const streamId = await chrome.tabCapture.getMediaStreamId({
-          targetTabId: tab.id,
-        });
-        log("got tabCapture streamId, starting offscreen recording (rect)", message.rect);
-        const result = await sendToOffscreen({
-          type: "START_RECORDING",
-          streamId,
-          rect: message.rect,
-          viewportWidth: message.viewportWidth,
-          viewportHeight: message.viewportHeight,
-          dpr: message.dpr,
-          lightweight: message.lightweight,
-          fps: message.fps,
-          diffThreshold: message.diffThreshold,
-          size: message.size,
-          masks: message.masks,
-          format: message.format,
+        const result = await startWithCursorOption(tab.id, message.hideCursor, async () => {
+          const streamId = await chrome.tabCapture.getMediaStreamId({
+            targetTabId: tab.id,
+          });
+          log("got tabCapture streamId, starting offscreen recording (rect)", message.rect);
+          return sendToOffscreen({
+            type: "START_RECORDING",
+            streamId,
+            rect: message.rect,
+            viewportWidth: message.viewportWidth,
+            viewportHeight: message.viewportHeight,
+            dpr: message.dpr,
+            lightweight: message.lightweight,
+            fps: message.fps,
+            diffThreshold: message.diffThreshold,
+            size: message.size,
+            masks: message.masks,
+            format: message.format,
+          });
         });
         if (result?.ok) {
           await rememberRecordingUrl(tab.url ?? sender.url);
@@ -880,7 +976,7 @@ chrome.commands.onCommand.addListener((command) => {
         await captureVideoFrameOnActiveTab();
         break;
       case "record-visible":
-        await startRecordingVisiblePage({ format: await savedRecordingFormat() });
+        await startRecordingVisiblePage(await savedRecordingOptions());
         break;
       case "record-stop":
         await stopRecordingAndSave();

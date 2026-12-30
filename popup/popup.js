@@ -8,6 +8,7 @@ const inputFps = document.getElementById("input-fps");
 const inputDiffThreshold = document.getElementById("input-diff-threshold");
 const selectSize = document.getElementById("select-size");
 const selectFormat = document.getElementById("select-format");
+const chkHideCursor = document.getElementById("chk-hide-cursor");
 
 // fps入力欄は数値のみ・1〜60に丸める(録画開始時にも念のため同じ丸めをかける)。
 function clampFps(value) {
@@ -35,7 +36,7 @@ inputDiffThreshold.addEventListener("change", () => {
   inputDiffThreshold.value = String(clampDiffThreshold(inputDiffThreshold.value));
 });
 
-// fps・差分しきい値・サイズ・形式は「最後に録画開始した時の値」を chrome.storage.local に
+// fps・差分しきい値・サイズ・形式・カーソルの扱いは「最後に録画開始した時の値」を chrome.storage.local に
 // 保存し、次回 popup を開いたときのデフォルト値として復元する(content-script.js と
 // 同じロジック。共有モジュール化はせずそれぞれのファイルに持たせている)。
 const GIF_SETTINGS_STORAGE_KEY = "gifSettings";
@@ -49,10 +50,11 @@ async function loadSavedGifSettings() {
       diffThreshold: clampDiffThreshold(saved.diffThreshold),
       size: ["large", "medium", "small"].includes(saved.size) ? saved.size : "large",
       format: saved.format === "mp4" ? "mp4" : "gif",
+      hideCursor: saved.hideCursor === true,
     };
   } catch (err) {
     console.error("failed to load saved GIF settings", err);
-    return { fps: 30, diffThreshold: 24, size: "large", format: "gif" };
+    return { fps: 30, diffThreshold: 24, size: "large", format: "gif", hideCursor: false };
   }
 }
 
@@ -126,6 +128,7 @@ function syncSettingControls() {
   selectFormat.disabled = recordingActive;
   inputFps.disabled = recordingActive;
   selectSize.disabled = recordingActive;
+  chkHideCursor.disabled = recordingActive;
   chkLightweight.disabled = recordingActive || isMp4;
   inputDiffThreshold.disabled = recordingActive || isMp4;
 }
@@ -159,6 +162,7 @@ btnRecordVisible.addEventListener("click", async () => {
     diffThreshold: clampDiffThreshold(inputDiffThreshold.value),
     size: selectSize.value,
     format: selectFormat.value,
+    hideCursor: chkHideCursor.checked,
   };
   saveGifSettings(gifSettings);
   const response = await send("START_RECORDING_VISIBLE", {
@@ -191,6 +195,7 @@ document.getElementById("btn-shortcuts").addEventListener("click", () => {
   inputDiffThreshold.value = String(savedSettings.diffThreshold);
   selectSize.value = savedSettings.size;
   selectFormat.value = savedSettings.format;
+  chkHideCursor.checked = savedSettings.hideCursor;
   renderRecordingState(state);
 })();
 
