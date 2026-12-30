@@ -427,7 +427,7 @@
     const hideCursorLabel = document.createElement("label");
     hideCursorLabel.className = "gyazo-ext-tycoon-toolbar-lightweight";
     hideCursorLabel.title =
-      "録画にカーソルを入れない。録画中は画面上でもカーソルが見えなくなります(このツールバーの上では見えます)。別サイトの埋め込み(iframe)の上では消えません。";
+      "録画にカーソルを入れない。録画中は、選択範囲の上でだけ画面上のカーソルも見えなくなります。別サイトの埋め込み(iframe)の上では消えません。";
     const hideCursorCheckbox = document.createElement("input");
     hideCursorCheckbox.type = "checkbox";
     hideCursorLabel.appendChild(hideCursorCheckbox);

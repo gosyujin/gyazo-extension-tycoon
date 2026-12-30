@@ -515,6 +515,8 @@ async function captureVideoFrameOnActiveTab() {
 //   復元された(bfcache)ページに、カーソルが消えた状態が残る。
 // - 対象の絞り込みは子孫セレクタではなくスタイルクエリで行う(ページの Shadow DOM の中にも
 //   効かせるため)。拡張機能自身の UI(ツールバー等)は 0 に戻し、停止ボタンを押せるようにする。
+// - 選択範囲だけの録画では、範囲の外では隠さない(録画に入らないうえ、押したいリンクを探せなく
+//   なるため)。ポインタが範囲に入っている間だけ属性を付ける。
 const HIDE_CURSOR_ATTR = "data-gyazo-ext-tycoon-hide-cursor";
 const EXT_UI = '[class*="gyazo-ext-tycoon"]';
 const HIDE_CURSOR_CSS = `
@@ -530,19 +532,77 @@ function hideCursorCssInjection(tabId) {
   return { target: { tabId, allFrames: true }, css: HIDE_CURSOR_CSS, origin: "USER" };
 }
 
-async function hideCursor(tabId) {
+// ページの全フレームに注入して実行する(この関数の外の変数は使えない)。
+// rect: 録画する範囲(タブ全体のビューポート基準、CSS px)。null ならページ全体で隠す。
+function startCursorHidingInPage(attr, rect) {
+  // カーソル画像はポインタの位置からはみ出して描かれるので、範囲より少し外側から隠す。
+  const MARGIN = 24;
+  // 隠す指定が画面に反映されるまで1〜2コマ遅れるので、動いている先を見越して早めに隠す。
+  const LOOKAHEAD_MOVES = 2;
+  const MOVE_GAP_MS = 100; // これ以上空いた移動は続きとみなさない(見越しの計算に使わない)
+
+  window.__gyazoExtTycoonStopCursorHiding?.();
+  const root = document.documentElement;
+  let last = null;
+
+  // このフレームの左上の、タブ全体のビューポートでの位置。別サイトのフレームの中なら null。
+  function frameOffset() {
+    let x = 0;
+    let y = 0;
+    for (let w = window; w !== window.top; w = w.parent) {
+      const frame = w.frameElement;
+      if (!frame) return null;
+      const r = frame.getBoundingClientRect();
+      x += r.left + frame.clientLeft;
+      y += r.top + frame.clientTop;
+    }
+    return { x, y };
+  }
+
+  function isNearRect(x, y) {
+    return (
+      x >= rect.left - MARGIN &&
+      x <= rect.left + rect.width + MARGIN &&
+      y >= rect.top - MARGIN &&
+      y <= rect.top + rect.height + MARGIN
+    );
+  }
+
+  function onPointerMove(e) {
+    const offset = frameOffset();
+    if (!offset) return;
+    const x = e.clientX + offset.x;
+    const y = e.clientY + offset.y;
+    const continued = last && e.timeStamp - last.time < MOVE_GAP_MS;
+    const dx = continued ? x - last.x : 0;
+    const dy = continued ? y - last.y : 0;
+    last = { x, y, time: e.timeStamp };
+    let hidden = false;
+    for (let i = 0; i <= LOOKAHEAD_MOVES; i++) hidden ||= isNearRect(x + dx * i, y + dy * i);
+    root.toggleAttribute(attr, hidden);
+  }
+
+  function stop() {
+    window.removeEventListener("pointermove", onPointerMove, true);
+    window.removeEventListener("pagehide", stop);
+    root.removeAttribute(attr);
+    delete window.__gyazoExtTycoonStopCursorHiding;
+  }
+  window.__gyazoExtTycoonStopCursorHiding = stop;
+  window.addEventListener("pagehide", stop);
+  if (rect) window.addEventListener("pointermove", onPointerMove, { capture: true, passive: true });
+  else root.setAttribute(attr, "");
+}
+
+async function hideCursor(tabId, rect) {
   // 途中で失敗しても restoreCursor() で戻せるよう、先に対象のタブを覚えておく
   // (停止までにサービスワーカーが再起動されうるので chrome.storage.session に持つ)。
   await chrome.storage.session.set({ cursorHiddenTabId: tabId });
   await chrome.scripting.insertCSS(hideCursorCssInjection(tabId));
   await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
-    args: [HIDE_CURSOR_ATTR],
-    func: (attr) => {
-      const root = document.documentElement;
-      root.setAttribute(attr, "");
-      window.addEventListener("pagehide", () => root.removeAttribute(attr), { once: true });
-    },
+    args: [HIDE_CURSOR_ATTR, rect ?? null],
+    func: startCursorHidingInPage,
   });
 }
 
@@ -554,8 +614,7 @@ async function restoreCursor() {
   try {
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
-      args: [HIDE_CURSOR_ATTR],
-      func: (attr) => document.documentElement.removeAttribute(attr),
+      func: () => window.__gyazoExtTycoonStopCursorHiding?.(),
     });
     await chrome.scripting.removeCSS(hideCursorCssInjection(tabId));
   } catch (err) {
@@ -565,11 +624,12 @@ async function restoreCursor() {
 }
 
 // start(録画開始処理。{ ok } を返す)の前にカーソルを隠し、開始できなければ元に戻す。
-async function startWithCursorOption(tabId, hide, start) {
+// rect は選択範囲の録画のときだけ渡す(hideCursor 参照)。
+async function startWithCursorOption(tabId, { hide, rect }, start) {
   // 録画中にもう一度開始しようとした場合(開始は失敗する)に、進行中の録画の状態を変えない。
   if (!hide || (await queryRecordingState()).isRecording) return start();
   try {
-    await hideCursor(tabId);
+    await hideCursor(tabId, rect);
   } catch (err) {
     // 録画自体はできるので続けるが、カーソルが写ることは知らせる。
     console.error(LOG_PREFIX, "hideCursor failed", err);
@@ -589,7 +649,7 @@ async function startWithCursorOption(tabId, hide, start) {
 
 async function startRecordingVisiblePage({ lightweight, fps, diffThreshold, size, format, hideCursor } = {}) {
   const tab = await getActiveTab();
-  const result = await startWithCursorOption(tab.id, hideCursor, async () => {
+  const result = await startWithCursorOption(tab.id, { hide: hideCursor }, async () => {
     const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
     log("got tabCapture streamId, starting offscreen recording (visible page)");
     return sendToOffscreen({ type: "START_RECORDING", streamId, lightweight, fps, diffThreshold, size, format });
@@ -901,7 +961,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // content script 側で選択が完了すると送られてくる。
       case "RECT_READY_FOR_RECORDING": {
         const tab = sender.tab;
-        const result = await startWithCursorOption(tab.id, message.hideCursor, async () => {
+        const cursorOption = { hide: message.hideCursor, rect: message.rect };
+        const result = await startWithCursorOption(tab.id, cursorOption, async () => {
           const streamId = await chrome.tabCapture.getMediaStreamId({
             targetTabId: tab.id,
           });
