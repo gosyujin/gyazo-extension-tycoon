@@ -39,6 +39,8 @@
   display: flex;
   /* マスク用ボタンが増えたぶん、狭いウィンドウでは折り返して画面内に収める */
   flex-wrap: wrap;
+  /* 右端に寄せても縮んで折り返さないよう、幅は置く位置に関係なく中身で決める */
+  width: max-content;
   max-width: calc(100vw - 12px);
   box-sizing: border-box;
   align-items: center;
@@ -49,6 +51,22 @@
   border-radius: 6px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+/* バーを動かすためのつまみ(点を並べた模様) */
+.gyazo-ext-tycoon-toolbar-handle {
+  flex-shrink: 0;
+  align-self: stretch;
+  width: 14px;
+  min-height: 24px;
+  background: radial-gradient(circle, #999 1.2px, transparent 1.5px) center / 6px 6px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.gyazo-ext-tycoon-toolbar-handle:active {
+  cursor: grabbing;
 }
 
 .gyazo-ext-tycoon-toolbar button {
@@ -72,6 +90,7 @@
 
 .gyazo-ext-tycoon-toolbar-counter {
   display: flex;
+  min-width: 120px; /* 録画中に桁が増えてもバーの幅が変わらないように */
   align-items: center;
   font-size: 11px;
   color: #666;

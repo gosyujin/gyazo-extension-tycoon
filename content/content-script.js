@@ -256,6 +256,14 @@
     // finally で安全に表示を戻せるようローカル参照を持っておく。
     const bar = toolbarEl;
 
+    // つまみ。バーは選択範囲のすぐ隣に出るので、押したいボタンが反対側にあると、録画中に
+    // カーソルが範囲を横切ってしまう。使う場所の近くへ動かせるようにする。
+    const handleEl = document.createElement("span");
+    handleEl.className = "gyazo-ext-tycoon-toolbar-handle";
+    handleEl.title = "ドラッグでバーを移動";
+    makeDraggable(bar, handleEl);
+    bar.appendChild(handleEl);
+
     // 撮影・録画の間は選択枠もマスクのプレビューも隠す(どちらも画面に実在する要素なので、
     // 隠さないと写り込む。マスクは offscreen 側で画素に焼き込むため、プレビューは不要)。
     function setOverlaysHidden(hidden) {
@@ -560,6 +568,29 @@
     const top = fitsBelow ? below : Math.max(0, rect.top - margin - el.offsetHeight);
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
+  }
+
+  // handle のドラッグで el(position: fixed)を動かせるようにする。画面の外には出さない。
+  function makeDraggable(el, handle) {
+    let grab = null; // つかんだ位置(el の左上からの距離)
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      grab = { x: e.clientX - r.left, y: e.clientY - r.top };
+      handle.setPointerCapture(e.pointerId);
+    });
+    handle.addEventListener("pointermove", (e) => {
+      if (!grab) return;
+      const maxLeft = document.documentElement.clientWidth - el.offsetWidth;
+      const maxTop = window.innerHeight - el.offsetHeight;
+      el.style.left = `${Math.max(0, Math.min(e.clientX - grab.x, maxLeft))}px`;
+      el.style.top = `${Math.max(0, Math.min(e.clientY - grab.y, maxTop))}px`;
+    });
+    // pointerup / pointercancel のどちらでも、最後に必ず届く
+    handle.addEventListener("lostpointercapture", () => {
+      grab = null;
+    });
   }
 
   // --- 矩形選択 ---
