@@ -11,3 +11,4 @@ paths:
 - content script にメッセージを送るときは、まず `chrome.tabs.sendMessage` を試し、受信側がいない場合だけ注入して再送する(`sendToContentScript()`)。すでに選択を保持しているタブに「念のため注入」しない(content script の再注入は選択状態を全部消す)。
 - **`chrome.notifications` の `iconUrl` は `chrome.runtime.getURL()` で渡す。** 相対パスは `background/` 基準で解決され、通知が一切出なくなる(README 2026-12-30)。
 - **録画が終わる経路を足したら、必ず `restoreCursor()` を呼ぶ**(今は停止・自動停止・開始失敗)。呼び忘れると、「カーソルを隠す」で録画したページのカーソルが消えたままになる(README 2026-12-30)。
+- **ページに CSS を差し込んだ直後に `tabCapture` を始めない。** 動きの無いページでは最初の1コマが届かず、録画が始まらない。`requestAnimationFrame` 2回分待つ(README 2026-12-30)。

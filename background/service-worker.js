@@ -592,6 +592,15 @@ function startCursorHidingInPage(attr, rect) {
   window.addEventListener("pagehide", stop);
   if (rect) window.addEventListener("pointermove", onPointerMove, { capture: true, passive: true });
   else root.setAttribute(attr, "");
+
+  // CSS を差し込んだ直後に録画を始めると、動きの無いページでは最初の1コマが届かず、画面が
+  // 描き直されるまで録画が始まらない(README 2026-12-30)。描画が落ち着くまで待ってから戻る。
+  // 描画が止まっているタブでは requestAnimationFrame が呼ばれないので、時間でも打ち切る。
+  if (window !== window.top) return;
+  return new Promise((resolve) => {
+    setTimeout(resolve, 200);
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  });
 }
 
 async function hideCursor(tabId, rect) {
