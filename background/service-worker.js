@@ -17,12 +17,15 @@ function log(...args) {
 }
 
 function notify(message, { isError = false } = {}) {
-  chrome.notifications.create({
-    type: "basic",
-    iconUrl: "icons/icon128.png",
-    title: isError ? "Gyazo Extension Tycoon - エラー" : "Gyazo Extension Tycoon",
-    message,
-  });
+  chrome.notifications
+    .create({
+      type: "basic",
+      // 相対パスはこのファイルのある background/ を基準に解決されて見つからず、通知自体が出なくなる。
+      iconUrl: chrome.runtime.getURL("icons/icon128.png"),
+      title: isError ? "Gyazo Extension Tycoon - エラー" : "Gyazo Extension Tycoon",
+      message,
+    })
+    .catch((err) => console.error(LOG_PREFIX, "notification failed", message, err));
 }
 
 // popup を閉じている間(矩形/要素選択からの録画開始など)も録画中であることが
