@@ -165,7 +165,7 @@
     return Math.min(255, Math.max(0, n));
   }
 
-  // fps・差分しきい値・サイズ・形式は「最後に録画開始した時の値」を chrome.storage.local に
+  // fps・差分しきい値・サイズ・形式・カーソルの扱いは「最後に録画開始した時の値」を chrome.storage.local に
   // 保存し、次回ツールバー表示時のデフォルト値として復元する(popup/popup.jsと同じ
   // ロジック。共有モジュール化はせずそれぞれのファイルに持たせている)。
   const GIF_SETTINGS_STORAGE_KEY = "gifSettings";
@@ -179,10 +179,11 @@
         diffThreshold: clampDiffThreshold(saved.diffThreshold),
         size: ["large", "medium", "small"].includes(saved.size) ? saved.size : "large",
         format: saved.format === "mp4" ? "mp4" : "gif",
+        hideCursor: saved.hideCursor === true,
       };
     } catch (err) {
       console.error(LOG_PREFIX, "failed to load saved GIF settings", err);
-      return { fps: 30, diffThreshold: 24, size: "large", format: "gif" };
+      return { fps: 30, diffThreshold: 24, size: "large", format: "gif", hideCursor: false };
     }
   }
 
@@ -421,12 +422,25 @@
     sizeLabel.appendChild(sizeSelect);
     toolbarEl.appendChild(sizeLabel);
 
+    // 録画にマウスカーソルを入れない(popup側にも同じものがある)。隠す処理自体は
+    // background が行う(background/service-worker.js の hideCursor 参照)。
+    const hideCursorLabel = document.createElement("label");
+    hideCursorLabel.className = "gyazo-ext-tycoon-toolbar-lightweight";
+    hideCursorLabel.title =
+      "録画にカーソルを入れない。録画中は画面上でもカーソルが見えなくなります(このツールバーの上では見えます)。別サイトの埋め込み(iframe)の上では消えません。";
+    const hideCursorCheckbox = document.createElement("input");
+    hideCursorCheckbox.type = "checkbox";
+    hideCursorLabel.appendChild(hideCursorCheckbox);
+    hideCursorLabel.appendChild(document.createTextNode("カーソルを隠す"));
+    toolbarEl.appendChild(hideCursorLabel);
+
     // 録画中はすべての設定を固定する。軽量化と差分しきい値は GIF 専用なので mp4 でも無効にする。
     function syncSettingControls() {
       const isMp4 = formatSelect.value === "mp4";
       formatSelect.disabled = recordingActive;
       fpsInput.disabled = recordingActive;
       sizeSelect.disabled = recordingActive;
+      hideCursorCheckbox.disabled = recordingActive;
       lightweightCheckbox.disabled = recordingActive || isMp4;
       diffThresholdInput.disabled = recordingActive || isMp4;
     }
@@ -439,6 +453,7 @@
       diffThresholdInput.value = String(settings.diffThreshold);
       sizeSelect.value = settings.size;
       formatSelect.value = settings.format;
+      hideCursorCheckbox.checked = settings.hideCursor;
       syncSettingControls();
     });
 
@@ -508,6 +523,7 @@
               diffThreshold: clampDiffThreshold(diffThresholdInput.value),
               size: sizeSelect.value,
               format: formatSelect.value,
+              hideCursor: hideCursorCheckbox.checked,
             };
             saveGifSettings(gifSettings);
             const result = await onStartRecording({
@@ -627,7 +643,7 @@
         log("CROP_SELECTION_READY response", res);
       },
       canRecord: true,
-      onStartRecording: ({ lightweight, fps, diffThreshold, size, format } = {}) =>
+      onStartRecording: ({ lightweight, fps, diffThreshold, size, format, hideCursor } = {}) =>
         chrome.runtime.sendMessage({
           type: "RECT_READY_FOR_RECORDING",
           rect,
@@ -640,6 +656,7 @@
           diffThreshold,
           size,
           format,
+          hideCursor,
         }),
       outlineEl: selectionBoxEl,
     });
@@ -852,7 +869,7 @@
       // スクロールしながらのタイル分割には対応できない(録画中にスクロール位置を
       // 動かすと録画内容自体が乱れる)。ビューポートに収まる要素のみ録画可能にする。
       recordDisabledReason: "選択した要素は画面からはみ出しているため録画できません(画像保存は可能です)",
-      onStartRecording: ({ lightweight, fps, diffThreshold, size, format } = {}) =>
+      onStartRecording: ({ lightweight, fps, diffThreshold, size, format, hideCursor } = {}) =>
         chrome.runtime.sendMessage({
           type: "RECT_READY_FOR_RECORDING",
           rect: rectPayload,
@@ -865,6 +882,7 @@
           diffThreshold,
           size,
           format,
+          hideCursor,
         }),
       outlineEl: highlightEl,
     });

@@ -10,3 +10,4 @@ paths:
 - **`chrome.tabs.captureVisibleTab` は実質2回/秒程度のレート制限がある。** 超えると例外にならず `undefined` が返るだけなので、呼び出し側で必ずチェックする(フルページ撮影で一部タイルが `undefined` になり、`fetch()` で `Failed to fetch` に化けた)。連続呼び出しには呼び出し間隔のレートリミッター(実測で550ms以上)を入れ、失敗時はリトライする。
 - content script にメッセージを送るときは、まず `chrome.tabs.sendMessage` を試し、受信側がいない場合だけ注入して再送する(`sendToContentScript()`)。すでに選択を保持しているタブに「念のため注入」しない(content script の再注入は選択状態を全部消す)。
 - **`chrome.notifications` の `iconUrl` は `chrome.runtime.getURL()` で渡す。** 相対パスは `background/` 基準で解決され、通知が一切出なくなる(README 2026-12-30)。
+- **録画が終わる経路を足したら、必ず `restoreCursor()` を呼ぶ**(今は停止・自動停止・開始失敗)。呼び忘れると、「カーソルを隠す」で録画したページのカーソルが消えたままになる(README 2026-12-30)。
